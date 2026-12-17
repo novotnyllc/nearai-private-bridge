@@ -35,11 +35,11 @@ check_listeners $SENT_PORT:sentinel $CAND_PORT:candidate $BRIDGE_PORT:fake
 CAN="u3c$(openssl rand -hex 12)"
 U3=$($U1C node -e '
 const base="http://127.0.0.1:"+process.argv[1], can=process.argv[2]
-;(async()=>{const m=await fetch(base+"/v1/models");const ids=((await m.json()).data||[]).map(x=>x.id).filter(i=>i.includes("DeepSeek")).sort()
-const c=await fetch(base+"/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model:"DeepSeek-V4.1-Flash-1214-abliterated",messages:[{role:"user",content:can}]}),signal:AbortSignal.timeout(60000)})
+;(async()=>{const m=await fetch(base+"/v1/models");const ids=((await m.json()).data||[]).map(x=>x.id).filter(i=>i.startsWith("nearai/")).sort()
+const c=await fetch(base+"/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model:"beta-e2ee-chat",messages:[{role:"user",content:can}]}),signal:AbortSignal.timeout(60000)})
 const t=await c.text();console.log(JSON.stringify({models_status:m.status,ids,chat_status:c.status,choices:t.includes("\"choices\""),echo:t.includes(can)}))})().catch(e=>{console.log(JSON.stringify({error:e.name}));process.exit(1)})' $CAND_PORT "$CAN") || fail "U3 client: $U3"
 echo "u3 client: $U3"
-[[ "$(jq -c '[.models_status,.ids]' <<<"$U3")" == '[200,["nearai/deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated"]]' ]] || fail "U3 discovery through OCX"
+[[ "$(jq -c '[.models_status,.ids]' <<<"$U3")" == '[200,["nearai/fixture-org/alpha-tee-chat","nearai/fixture-org/beta-e2ee-chat"]]' ]] || fail "U3 discovery through OCX"
 [[ "$(jq -c '[.chat_status,.choices,.echo]' <<<"$U3")" == '[422,false,false]' ]] || fail "U3 chat was not a 422 fail-closed with no answer"
 starts=$(cat "$RUN/fake/starts" 2>/dev/null || echo 0)
 [[ "$starts" -ge 1 ]] || fail "U3 bridge never started verification"

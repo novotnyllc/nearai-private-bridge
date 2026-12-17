@@ -1,12 +1,38 @@
 #!/bin/zsh
-# Live abliterated-only candidate. Builds one image from an allowlisted snapshot of the committed HEAD, starts
+# Live candidate for the account's discovered TEE models. Builds one image from an allowlisted snapshot of the committed HEAD, starts
 # one detached disposable guest, proves egress isolation, then hands the NEAR key to live-run.sh on stdin.
-# Usage: <one-line key> | test/isolation/run-live.zsh
+# Usage: <one-line key> | test/isolation/run-live.zsh [--refresh]
+#   --refresh skips importing the sealed catalog cache; it is still exported after LIVE_READY.
 # Ordered stop from another shell: container exec <guest> /opt/u0/harness/live-run.sh stop
 set -euo pipefail
 exec 3<&0 0</dev/null  # the key stays on fd 3; only the final exec receives it
 [[ ! -t 3 ]] || { echo "refusing: pipe the key on stdin" >&2; exit 72; }
+refresh=0
+case "${1:-}" in --refresh) refresh=1; shift;; "") ;; *) echo "usage: run-live.zsh [--refresh]" >&2; exit 64;; esac
+(( $# == 0 )) || { echo "usage: run-live.zsh [--refresh]" >&2; exit 64; }
 repo=${0:A:h:h:h}
+# Sealed catalog cache: opaque single-line base64 from the bridge, no key; optional, errors are nonfatal.
+cache_dir=$HOME/Library/Caches/nearai-private-bridge cache=$HOME/Library/Caches/nearai-private-bridge/models.enc
+blob_ok() { (( ${#1} > 0 && ${#1} <= 262144 )) && [[ $1 =~ '^[A-Za-z0-9+/]+={0,2}$' ]]; }
+import_cache() {
+  local blob
+  [[ -d $cache_dir && ! -L $cache_dir && -f $cache && ! -L $cache ]] || return 0
+  [[ "$(stat -f '%u %Lp' "$cache_dir")" == "$UID 700" && "$(stat -f '%u %Lp' "$cache")" == "$UID 600" ]] || { echo "catalog cache: bad owner or mode, skipped" >&2; return 0; }
+  (( $(stat -f %z "$cache") <= 262145 )) || { echo "catalog cache: too large, skipped" >&2; return 0; }
+  blob=$(<"$cache"); blob_ok "$blob" || { echo "catalog cache: malformed, skipped" >&2; return 0; }
+  print -r -- "$blob" | timeout -k 3 30 container exec -i "$run" sh -c 'umask 077; f=/run/nearai-catalog/models.enc; head -c 262145 > "$f.tmp" && chown 2001:2001 "$f.tmp" && mv -f "$f.tmp" "$f"' \
+    || echo "catalog cache: import failed, continuing" >&2
+}
+export_cache() {
+  local blob tmp
+  timeout -k 3 30 container exec "$run" sh -c 'test "$(hostname)" = "$RUN_MARKER"' || { echo "catalog cache: guest identity, not exported" >&2; return 0; }
+  blob=$(timeout -k 3 30 container exec "$run" sh -c 'f=/run/nearai-catalog/models.enc; test -f "$f" && test ! -L "$f" && test "$(stat -c %s "$f")" -le 262145 && cat "$f"') || { echo "catalog cache: none to export" >&2; return 0; }
+  blob_ok "$blob" || { echo "catalog cache: malformed export, not saved" >&2; return 0; }
+  [[ ! -L $cache_dir ]] || { echo "catalog cache: dir is a symlink, not saved" >&2; return 0; }
+  mkdir -p -m 700 "$cache_dir" && [[ "$(stat -f '%u %Lp' "$cache_dir")" == "$UID 700" ]] || { echo "catalog cache: bad dir, not saved" >&2; return 0; }
+  tmp=$(mktemp "$cache_dir/.models.enc.XXXXXX") || return 0
+  { print -r -- "$blob" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$cache"; } || { rm -f "$tmp"; echo "catalog cache: save failed" >&2; }
+}
 run="nearai-live-$(uuidgen 3<&- </dev/null | tr 'A-Z' 'a-z' 3<&-)"
 image="nearai-live:${run#nearai-live-}"
 ctx=
@@ -71,8 +97,18 @@ EOF
   timeout -k 3 120 container exec "$run" bash /opt/u0/harness/egress.sh || refuse 70 "egress proof"
   timeout -k 3 30 container exec "$run" sh -c '/usr/sbin/nft list chain inet egress out | grep -q "policy drop" && test -z "$(ss -Hltn)"' \
     || refuse 70 "pinned policy or listener check"
+  timeout -k 3 30 container exec "$run" install -d -o 2001 -g 2001 -m 700 /run/nearai-catalog || refuse 70 "catalog dir"
+  (( refresh )) || import_cache
   echo "guest $run isolated; starting live-run"
 }
 prepare 3<&-
-timeout -k 3 1200 container exec -i "$run" /opt/u0/harness/live-run.sh <&3 3<&- || rc=$?
+exported=0
+set +e
+timeout -k 3 1200 container exec -i "$run" /opt/u0/harness/live-run.sh <&3 3<&- | while IFS= read -r line || [[ -n $line ]]; do
+  print -r -- "$line"
+  if [[ $line == *LIVE_READY* ]] && (( ! exported )); then exported=1; export_cache 3<&- </dev/null; fi
+done
+ps=(${pipestatus[@]})
+set -e
+rc=${ps[1]}; (( rc != 0 || ps[2] == 0 )) || rc=${ps[2]}
 exec 3<&-

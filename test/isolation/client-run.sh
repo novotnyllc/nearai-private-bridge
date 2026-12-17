@@ -37,8 +37,8 @@ cnt() { /usr/sbin/nft -j list counter inet "$1" "$2" | jq '.nftables[1].counter.
 mkdir -m 700 "$RUN/fake"; openssl rand -hex 32 > "$RUN/fake/key"; chmod 600 "$RUN/fake/key"
 jq -n --arg m "$RUN_MARKER" --argjson c $CAND_PORT '{run:$m, profiles:{candidate:{port:$c}}}' > "$RUN/manifest.json"; chmod 600 "$RUN/manifest.json"
 make_profile candidate $CAND_PORT
-seed_config $CAND_PORT '{"nearfake":{}}' | jq --rawfile k "$RUN/fake/key" --arg u "http://127.0.0.1:$BRIDGE_PORT/v1" \
-  '.providers.nearfake={adapter:"openai-chat", authMode:"key", baseUrl:$u, apiKey:($k|rtrimstr("\n")), allowPrivateNetwork:true, proxy:"direct", liveModels:true, aliasTemplate:"{modelBasename}"}' > "$RUN/candidate/.opencodex/config.json"
+seed_config $CAND_PORT '{"nearai":{}}' | jq --rawfile k "$RUN/fake/key" --arg u "http://127.0.0.1:$BRIDGE_PORT/v1" \
+  '.providers.nearai={adapter:"openai-chat", authMode:"key", baseUrl:$u, apiKey:($k|rtrimstr("\n")), allowPrivateNetwork:true, proxy:"direct", liveModels:true, aliasTemplate:"{modelBasename}"}' > "$RUN/candidate/.opencodex/config.json"
 chown 1002:1002 "$RUN/candidate/.opencodex/config.json"; chmod 600 "$RUN/candidate/.opencodex/config.json"
 chown -R 1004:1004 "$RUN/fake"
 # Production bridge() with an injected fake verified client stands in for NEAR.
@@ -67,7 +67,7 @@ const client = {
     return { id, signatureKind: 'provider_tee', attestations: byId.get(id) === 'u4_m2' ? [] : [node], signature: { signedText: target + ':request:response' } } },
   clearResponseCache() {}
 }
-const server = bridge(() => client, createHash('sha256').update(key).digest('hex'), { models: [target], port: +port, timeoutMs: 20_000, retry: { baseMs: 100, maxMs: 400 } })
+const server = bridge(() => client, createHash('sha256').update(key).digest('hex'), { models: [target, 'deepseek-ai/DeepSeek-V4.1-Flash-1214'], port: +port, timeoutMs: 20_000, retry: { baseMs: 100, maxMs: 400 } })
 server.on('error', () => process.exit(1))
 // The driver subscribes to its own status feed and records only dispatch IDs and stages.
 server.listen(+port, '127.0.0.1', async () => {
@@ -117,8 +117,13 @@ codex_run() { # marker -> exit code; writes $CH/<marker>.{out,last,err}
   echo $rc
 }
 F="$RUN/fake/requests.jsonl"
+S="$RUN/fake/stages.jsonl"
+slen() { if [[ -e "$S" ]]; then wc -l < "$S"; else echo 0; fi; }
+# Status records written while one prompt ran must be exactly one dispatch with the expected stages.
+stage_slice() { local got; sleep 0.3; got=$(tail -n +$(( $1 + 1 )) "$S" | jq -sc 'group_by(.dispatch) | map(map(.stage) | join(","))')
+  [[ "$got" == "[\"$2\"]" ]] || fail "status for $3: $got, expected $2"; echo "status for $3: $2"; }
 echo "== Codex exec through candidate OCX"
-rc1=$(codex_run u4_m1)
+s1=$(slen); rc1=$(codex_run u4_m1); stage_slice $s1 checking,sdk_submitted,receipt_pending,verified,delivered u4_m1
 echo "codex exit=$rc1 last=[$(cat "$CH/u4_m1.last" 2>/dev/null)] events=$(jq -r .type "$CH/u4_m1.out" 2>/dev/null | sort | uniq -c | tr -s ' \n' ' ')"
 tail -c 1500 "$CH/u4_m1.err" | sed 's/^/  codex stderr: /'
 echo "fake wire: $(jq -c '[.m,.p,.auth,.model,.marker,.stream,.tools,.accepted]' "$F" 2>/dev/null | tr '\n' ' ')"
@@ -138,14 +143,33 @@ echo "$RUN_MARKER" > /run/live-ready; chmod 600 /run/live-ready
 sed -e 's/^PORT=19437 OCX_UID=2002 /PORT=28141 OCX_UID=1002 /' -e 's/NEARAI_MARKER=\$MARK/U0_RUN=$MARK/' -e 's/BR_UID=2001/BR_UID=1004/' /opt/u4/run-client.sh > /opt/u4/run-client.offline.sh; chmod 700 /opt/u4/run-client.offline.sh
 grep -q '^PORT=28141 OCX_UID=1002 ' /opt/u4/run-client.offline.sh || fail "offline copy not pinned"
 for mk in u4_m3 u4_m4; do
-  a3=$(printf "Reply with the token $mk only." | /opt/u4/run-client.offline.sh "$LR") || fail "live runner failed"
-  echo "runner answer=[$a3]"
+  s3=$(slen)
+  a3=$(printf "Reply with the token $mk only." | /opt/u4/run-client.offline.sh --model "$([[ $mk == u4_m3 ]] && echo DeepSeek-V4.1-Flash-1214-abliterated || echo deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated)" "$LR") || fail "live runner failed"
+  echo "runner answer=[$a3]"; stage_slice $s3 checking,sdk_submitted,receipt_pending,verified,delivered $mk
   [[ "$a3" == ok:$mk && "$(jq -c "select(.kind==\"create\" and .marker==\"$mk\")" "$F" | wc -l)" == 1 && "$(jq -c "select(.kind==\"verify\" and .marker==\"$mk\")" "$F" | wc -l)" == 1 ]] || fail "runner $mk not exactly one submission with the answer"
 done
+n7=$(wc -l < "$F")
+lst=$(/opt/u4/run-client.offline.sh --list "$LR" < /dev/null) || fail "runner list failed"
+echo "runner list: $(tr '\n' ' ' <<<"$lst")"
+[[ "$lst" == $'nearai/deepseek-ai/DeepSeek-V4.1-Flash-1214\nnearai/deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated' ]] || fail "runner list"
+for args in "" "--model DeepSeek-V4.1-Flash-1017" "--model x\";y" "--bogus"; do
+  rcx=0; printf 'Reply with the token u4_m9 only.' | /opt/u4/run-client.offline.sh $args "$LR" >/dev/null 2>&1 || rcx=$?
+  [[ $rcx == 70 ]] || fail "runner selection '$args' exit $rcx, expected 70"
+done
+for case in empty repeated list; do rcx=0
+  case $case in
+    empty) /opt/u4/run-client.offline.sh --model "" "$LR" ;;
+    repeated) /opt/u4/run-client.offline.sh --model DeepSeek-V4.1-Flash-1214 --model DeepSeek-V4.1-Flash-1214 "$LR" ;;
+    list) /opt/u4/run-client.offline.sh --list --model DeepSeek-V4.1-Flash-1214 "$LR" ;;
+  esac < /dev/null > /dev/null 2>&1 || rcx=$?
+  [[ $rcx == 70 ]] || fail "runner $case selector exit $rcx, expected 70"
+done
+[[ "$(wc -l < "$F")" == "$n7" ]] || fail "refused selection dispatched"
+echo "runner refused an ambiguous default and unknown, malformed and invalid selections before dispatch"
 echo "codex home files after run: $(cd "$CH/home" && find . -type f | sort | tr '\n' ' ')"
 echo "== proof refusal fails closed"
 n0=$(wc -l < "$F")
-rc2=$(codex_run u4_m2)
+s2=$(slen); rc2=$(codex_run u4_m2); stage_slice $s2 checking,sdk_submitted,receipt_pending,failed u4_m2
 echo "codex exit=$rc2 last=[$(cat "$CH/u4_m2.last" 2>/dev/null)]"
 [[ "$rc2" == 1 ]] || fail "codex exit $rc2 with the provider stopped, expected 1"
 [[ ! -s "$CH/u4_m2.last" ]] || fail "final message with the provider stopped"

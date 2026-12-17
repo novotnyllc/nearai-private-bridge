@@ -4,7 +4,7 @@
 // caps the streamed body. A response it did not observe is refused.
 import { AsyncLocalStorage } from "node:async_hooks";
 import diagnostics from "node:diagnostics_channel";
-import { AttestationClient, InferenceClient } from "@nearai/inference-sdk/node";
+import { AttestationClient, InferenceClient, verifyGatewayAttestation } from "@nearai/inference-sdk/node";
 
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const GATEWAY_GET_TIMEOUT_MS = 30_000;
@@ -125,6 +125,26 @@ export class BoundedInferenceClient extends InferenceClient {
     return this.#attestation.fetchGatewayAttestation({ signingAlgo: this.signingAlgo, includeSpkiFingerprint: true });
   }
 
+  // Authenticated /v1/models through a freshly verified gateway (the client's gatewayVerification policy, as
+  // the SDK applies it before inference) and a fetch pinned to that verification's SPKI. Capped raw body.
+  async fetchModelCatalog() {
+    const policy = this.gatewayOptions.gatewayVerification?.policy;
+    if (policy === undefined) throw refuse("transport.catalog_policy");
+    const gateway = await this.fetchGatewayAttestation();
+    const verified = await verifyGatewayAttestation({ attestation: gateway.attestation, clientBinding: gateway.clientBinding,
+      policy, verifiers: this.gatewayOptions.gatewayVerification?.verifiers });
+    // Checked again here before any credential is attached.
+    const spki = gateway.clientBinding?.spkiFingerprint;
+    if (verified.tlsBinding?.kind !== "attested" || verified.tcbStatus !== "UpToDate" || this.signingAlgo !== "ed25519" ||
+        verified.signer?.signingAlgo !== "ed25519" || typeof spki !== "string" || spki === "" || verified.tlsBinding.spkiFingerprint !== spki) {
+      throw refuse("transport.catalog_unverified");
+    }
+    const response = await this.createGatewayFetch(spki)(new URL("models", this.baseUrl),
+      { method: "GET", headers: this.createCompletionHeaders(new Headers()) });
+    if (response.status !== 200) { await response.body?.cancel(); throw refuse("transport.catalog_status"); }
+    return response.text();
+  }
+
   createPinnedTlsFetch(spkiFingerprint) {
     const pinned = super.createPinnedTlsFetch(spkiFingerprint);
     return async (input, init) => {
@@ -136,7 +156,7 @@ export class BoundedInferenceClient extends InferenceClient {
 
 // Process-wide standard fetch policy for the standalone verifier only. The SDK's NVIDIA and Intel
 // evidence checks use global fetch; this limits it to their fixed HTTPS authorities and methods
-// (plus the unauthenticated model catalog), with no redirects, identity coding, a byte cap and a
+// with no redirects, identity coding, a byte cap and a
 // timeout. Everything else through global fetch is denied. Not installed on import.
 const EVIDENCE_TIMEOUT_MS = 30_000;
 const EVIDENCE_RULES = [
@@ -144,7 +164,6 @@ const EVIDENCE_RULES = [
   ["https://certificates.trustedservices.intel.com", "GET", "/IntelSGXRootCA.der"], // root CA CRL check in PCS mode
   ["https://nras.attestation.nvidia.com", "POST", "/v3/attest/gpu"],
   ["https://nras.attestation.nvidia.com", "GET", "/.well-known/jwks.json"],
-  ["https://cloud-api.near.ai", "GET", "/v1/models"],
 ];
 // AMD KDS for Turin SNP checks: CRL and chain without query, or one VCEK with the exact SPL query.
 const AMD_KDS = "https://kdsintf.amd.com";

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fresh Linux install of the NEAR AI bridge and one dedicated OCX profile for the abliterated model.
+# Fresh Linux install of the NEAR AI bridge and one dedicated OCX profile for the account's discovered TEE models.
 # Run as root inside a private network namespace:
 #   setup-linux.sh start <run-dir> 5<anonymous-pipe-with-NEAR-key    (run-dir absent, or empty and root-owned)
 #   setup-linux.sh stop <run-dir>
@@ -9,7 +9,6 @@
 # is seeded into the fresh home before the first start. Existing installations are refused.
 set -euo pipefail
 APP=/opt/u0/app OCX_PORT=19437 BRIDGE_PORT=28142 VUID=2001 OUID=2002 CUID=1006
-MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated
 fail() { echo "SETUP_FAIL: $1" >&2; exit "${2:-70}"; }
 [[ $EUID == 0 ]] || fail "run as root"
 cmd=${1:-}; R=${2:-}
@@ -84,7 +83,7 @@ setsid $(dropcmd $VUID) env -i PATH=/usr/bin:/bin NEARAI_MARKER="$M" python3 -I 
   4<<<"$DIG" > "$R/launcher.out" 2> /dev/null < /dev/null &
 lpid=$!
 exec 5<&-  # the key pipe stays only with the launcher
-for _ in $(seq 240); do grep -qx ready "$R/launcher.out" 2>/dev/null && break; [[ -e /proc/$lpid ]] || fail "launcher exited"; sleep 0.25; done
+for _ in $(seq 880); do grep -qx ready "$R/launcher.out" 2>/dev/null && break; [[ -e /proc/$lpid ]] || fail "launcher exited"; sleep 0.25; done
 grep -qx ready "$R/launcher.out" || fail "launcher not ready"
 record bridge $lpid $VUID $BRIDGE_PORT; check bridge || fail "bridge listener identity"
 # Challenge and HMAC check in Node with the digest on stdin, never in argv.
@@ -115,8 +114,21 @@ tr '\0' '\n' < "/proc/$opid/environ" | grep -qx "OPENCODEX_HOME=$H/.opencodex" |
 mgmt account add-key nearai --label local --json < "$R/bearer" > /dev/null || fail "add-key"
 # Cold-start discovery ran before the key existed; a keyed GET /v1/models must list exactly the one target under nearai/.
 check bridge || fail "bridge identity after discovery"; check ocx || fail "ocx identity after discovery"
-for _ in 1 2 3 4 5; do ids=$(drop $OUID env -i PATH=/usr/local/bin:/usr/bin:/bin node -e 'fetch("http://127.0.0.1:"+process.argv[1]+"/v1/models").then(r=>r.ok?r.json():Promise.reject()).then(j=>console.log(JSON.stringify((j.data||[]).map(m=>m.id).filter(i=>i.startsWith("nearai/")).sort()))).catch(()=>process.exit(1))' $OCX_PORT 5<&-) || ids=""; [[ "$ids" == "[\"nearai/$MODEL\"]" ]] && break; sleep 1; done
-[[ "$ids" == "[\"nearai/$MODEL\"]" ]] || fail "discovery list is not exactly the target"
+# The keyed bridge catalog must be nonempty and unique, and OCX must list exactly those ids under nearai/. GET only.
+disc() { tr -d '\n' < "$R/bearer" | drop $OUID env -i PATH=/usr/local/bin:/usr/bin:/bin node -e '
+let k="";process.stdin.on("data",x=>k+=x).on("end",async()=>{try{
+const get=(p,h)=>fetch("http://127.0.0.1:"+p+"/v1/models",{headers:h,redirect:"error",signal:AbortSignal.timeout(15000)});
+const b=await get(process.argv[1],{authorization:"Bearer "+k});if(b.status!==200)process.exit(2);
+const bi=((await b.json()).data||[]).map(m=>m&&m.id);
+const r=await get(process.argv[2],{});if(r.status!==200)process.exit(3);
+const oi=((await r.json()).data||[]).map(m=>m&&m.id).filter(i=>typeof i==="string"&&i.startsWith("nearai/")).map(i=>i.slice(7));
+const ok=a=>a.every(i=>typeof i==="string"&&/^[A-Za-z0-9._-]{1,128}\/[A-Za-z0-9._-]{1,128}$/.test(i))&&new Set(a).size===a.length;
+if(!bi.length||!ok(bi))process.exit(4);if(!ok(oi))process.exit(5);
+const s=a=>JSON.stringify([...a].sort());if(s(bi)!==s(oi))process.exit(6);console.log(s(bi))}catch{process.exit(1)}})' $BRIDGE_PORT $OCX_PORT 5<&-; }
+ids=""; drc=0
+for _ in 1 2 3 4 5; do drc=0; ids=$(disc) || drc=$?; [[ $drc == 0 ]] && break; [[ $drc == 3 || $drc == 6 ]] || break; sleep 1; done
+[[ $drc == 0 ]] || fail "model discovery rejected ($drc)"
+check bridge || fail "bridge identity after discovery"; check ocx || fail "ocx identity after discovery"
 mgmt provider snapshot > "$R/readback.json" || fail "snapshot"
 # Every template field except the redacted proxy must read back unchanged; extra server fields are listed.
 [[ "$(jq -c --slurpfile t "$T" '($t[0].provider|del(.proxy)) as $w | (.providers|has($t[0].name)) and .defaultProvider != $t[0].name and (.providers[$t[0].name] | with_entries(select(.key as $k | $w | has($k)))) == $w' "$R/readback.json")" == true ]] || fail "readback differs"

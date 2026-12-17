@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# U2 live egress guard. Runs as guest root inside a disposable container only. Pins three public
+# U2 live egress guard. Runs as guest root inside a disposable container only. Pins five public
 # hosts, allows only the verifier uid to reach them on TCP 443, proves the policy with nft counters,
-# then makes TLS-only connections and one unauthenticated catalog GET. No credentials, no inference.
+# then makes TLS-only connections. No HTTP request, credentials or inference.
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fail() { echo "EGRESS_REFUSE: $*" >&2; exit 70; }
@@ -72,22 +72,6 @@ for h in nras.attestation.nvidia.com api.trustedservices.intel.com certificates.
     s.on("error", (e) => { if (!done) { console.log("tls error", e.code); process.exitCode = 1; } });' "$h" || fail "tls to $h"
 done
 
-# One public unauthenticated catalog GET: no redirects, identity coding, 16 MiB cap, 15 s.
-as $VERIFIER node -e '
-  const req = require("node:https").get("https://cloud-api.near.ai/v1/models", { headers: { "accept-encoding": "identity", accept: "application/json" }, timeout: 15000, agent: false }, (res) => {
-    const g = res.socket.getEphemeralKeyInfo();
-    if (res.statusCode !== 200) { console.log("catalog status", res.statusCode); process.exit(1); }
-    if ((res.headers["content-encoding"] ?? "identity") !== "identity") { console.log("catalog coding refused"); process.exit(1); }
-    let n = 0; const parts = [];
-    res.on("data", (c) => { n += c.length; if (n > 16 * 1024 * 1024) { console.log("catalog too large"); process.exit(1); } parts.push(c); });
-    res.on("end", () => {
-      const rows = JSON.parse(Buffer.concat(parts)).data ?? [];
-      console.log("catalog tls", JSON.stringify(g), "rows", rows.length);
-      for (const r of rows.filter((r) => JSON.stringify(r.id ?? r.modelId ?? "").includes("1214"))) console.log("row", JSON.stringify(r).slice(0, 2500));
-    });
-  });
-  req.on("timeout", () => { console.log("catalog timeout"); req.destroy(); process.exit(1); });
-  req.on("error", (e) => { console.log("catalog error", e.code); process.exit(1); });' || fail "catalog"
 v1=$(nftc verifier_pinned); c2=$(nftc candidate_denied)
 echo "verifier_pinned $v0->$v1, candidate_denied $c1->$c2"
 [[ "$c2" == "$c1" ]] || fail "candidate traffic during live stage"

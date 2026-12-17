@@ -12,10 +12,10 @@ jobs:
     env:
       BASE: node@sha256:49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb42623
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - name: Install locked dependencies without lifecycle scripts
         run: docker run --rm --platform linux/arm64 -v "$PWD:/w" -w /w "$BASE" npm ci --ignore-scripts --no-audit --no-fund
       - name: Node tests with no network
-        run: docker run --rm --platform linux/arm64 --network none --cap-drop ALL --user 1000:1000 -e HOME=/tmp -v "$PWD:/w:ro" -w /w "$BASE" node --test
+        run: docker run --rm --platform linux/arm64 --network none --cap-drop ALL --user 1000:1000 -e HOME=/tmp -v "$PWD:/w:ro" -w /w "$BASE" sh -c 'node --test ./*.test.mjs'

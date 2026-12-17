@@ -49,7 +49,7 @@ def b64url(data):
 def proven(digest):
     challenge = b64url(secrets.token_bytes(32))
     expected = b64url(hmac.new(bytes.fromhex(digest.decode()), challenge.encode(), hashlib.sha256).digest())
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 210  # covers the catalog fetch and the 120 s proof window after it
     try:
         with socket.create_connection(('127.0.0.1', PORT), timeout=5) as conn:
             conn.sendall(f'GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\n'

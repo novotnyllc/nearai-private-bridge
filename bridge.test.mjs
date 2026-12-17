@@ -3,9 +3,11 @@ import assert from 'node:assert/strict'
 import { generateKeyPairSync, createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
-import { verifiedClient, bridge, runtimeSafe, createVerifier, canonicalModels, defaultPort, watchStatus, statusEvent, gateOpens } from './bridge.mjs'
+import { verifiedClient, bridge, runtimeSafe, createVerifier, defaultPort, watchStatus, statusEvent, gateOpens } from './bridge.mjs'
 import { toVerifiedChat, replay } from './chat.mjs'
 
+// Explicit offline test catalog; production discovers and proves models at startup.
+const canonicalModels = Object.freeze(['deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated'])
 const [target] = canonicalModels
 // The regular 1214 model is no longer served.
 const other = 'deepseek-ai/DeepSeek-V4.1-Flash-1214'
@@ -20,7 +22,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve))
 const receiptError = (status, resource = 'completion_signature') => Object.assign(new Error('prompt_sentinel'),
   { name: 'ApiError', failure: { code: 'api.http_status', details: { resource, status } } })
 
-function harness(timeoutMs, retry = { baseMs: 1, maxMs: 2 }, models) {
+function harness(timeoutMs, retry = { baseMs: 1, maxMs: 2 }, models = canonicalModels) {
   const calls = []
   const stats = { clears: 0, made: [] }
   const node = { signingPublicKey: 'test', gpuEvidence: 'verified', tcbStatus: 'UpToDate' }
@@ -90,9 +92,9 @@ test('local access, model, route and port are restricted before inference', asyn
     { model: target, input: 'hi' }, { ...payload, tools: [{ type: 'web_search' }] }])
     assert.equal((await h.send(bad)).status, 400)
   assert.equal(h.calls.length, 0)
-  for (const port of [19347, 19348, 80, 70000, 1.5]) assert.throws(() => bridge(() => h.client, digest, { port }))
+  for (const port of [19347, 19348, 80, 70000, 1.5]) assert.throws(() => bridge(() => h.client, digest, { port, models: canonicalModels }))
   const narrow = harness(undefined, undefined, [other, 'deepseek-ai/other'])
-  assert.deepEqual(JSON.parse((await narrow.send(payload, '/v1/models', {}, 'GET')).text).data.map(r => r.id), [])
+  assert.deepEqual(JSON.parse((await narrow.send(payload, '/v1/models', {}, 'GET')).text).data.map(r => r.id), [other, 'deepseek-ai/other'])
   assert.equal((await narrow.send(payload)).status, 400)
 })
 
@@ -314,7 +316,7 @@ test('unsafe runtime flags and untested runtimes are refused before credentials 
 test('the verifier accepts only canonical models and keeps one client per model', async () => {
   const made = []
   const h = harness()
-  const verify = createVerifier(name => { made.push(name); return h.client }, { baseMs: 1, maxMs: 2 })
+  const verify = createVerifier(name => { made.push(name); return h.client }, { baseMs: 1, maxMs: 2 }, canonicalModels)
   const messages = [{ role: 'user', content: 'hi' }]
   for (const bad of ['deepseek-ai/DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4.1-Flash-1214', 'other', undefined])
     await assert.rejects(verify({ model: bad, messages }, AbortSignal.timeout(1000)))
@@ -354,10 +356,10 @@ test('Chat validation refuses unknown inputs, remote content, unmatched tools an
 test('bare canonical names resolve to full IDs, 1017 stays refused and catalog metadata is listed', async () => {
   const h = harness(undefined, undefined, [{ id: target, object: 'model', owned_by: 'nearai', context_length: 1048576 }, other])
   const list = JSON.parse((await h.send(payload, '/v1/models', {}, 'GET')).text).data
-  assert.deepEqual(list, [{ id: target, object: 'model', owned_by: 'nearai', context_length: 1048576 }])
+  assert.deepEqual(list, [{ id: target, object: 'model', owned_by: 'nearai', context_length: 1048576 }, { id: other, object: 'model', owned_by: 'nearai' }])
   assert.equal((await h.send({ ...payload, stream: false, model: 'DeepSeek-V4.1-Flash-1214-abliterated' })).status, 200)
   assert.equal(h.calls[0].model, target)
-  for (const model of ['DeepSeek-V4.1-Flash-1017-abliterated', 'deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated', other, 'DeepSeek-V4.1-Flash-1214', 'deepseek-ai/DeepSeek-V4.1-Flash'])
+  for (const model of ['DeepSeek-V4.1-Flash-1017-abliterated', 'deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated', 'deepseek-ai/DeepSeek-V4.1-Flash'])
     assert.equal((await h.send({ ...payload, model })).status, 400)
   assert.equal(h.calls.length, 1)
 })
@@ -550,7 +552,7 @@ test('status events follow a fixed schema and only expected values are copied', 
 test('the status reader proves the listener on the same connection before sending the bearer', async () => {
   const h = harness()
   const port = 28197
-  const server = bridge(() => h.client, digest, { port, retry: { baseMs: 1, maxMs: 2 } })
+  const server = bridge(() => h.client, digest, { port, models: canonicalModels, retry: { baseMs: 1, maxMs: 2 } })
   await new Promise(resolve => server.listen(port, '127.0.0.1', resolve))
   try {
     const controller = new AbortController()
@@ -599,7 +601,7 @@ test('the status reader proves the listener on the same connection before sendin
 test('before the supervisor gate opens only the HMAC challenge is answered', async () => {
   const h = harness()
   const gate = Promise.withResolvers()
-  const server = bridge(() => h.client, digest, { gate: gate.promise, retry: { baseMs: 1, maxMs: 2 } })
+  const server = bridge(() => h.client, digest, { models: canonicalModels, gate: gate.promise, retry: { baseMs: 1, maxMs: 2 } })
   const send = requester(server)
   assert.equal((await send({ ...payload, stream: false })).status, 503)
   assert.equal((await send(payload, '/v1/models', {}, 'GET')).status, 503)
@@ -612,7 +614,7 @@ test('before the supervisor gate opens only the HMAC challenge is answered', asy
   assert.equal((await send({ ...payload, stream: false })).status, 200)
   assert.equal(h.calls.length, 1)
   const closed = Promise.withResolvers()
-  const shut = requester(bridge(() => h.client, digest, { gate: closed.promise }))
+  const shut = requester(bridge(() => h.client, digest, { models: canonicalModels, gate: closed.promise }))
   closed.reject(new Error('gate'))
   await tick()
   assert.equal((await shut({ ...payload, stream: false })).status, 503)
@@ -650,7 +652,7 @@ async function within(promise, ms) {
 test('a status subscription is acknowledged before any request, and a held subscription times out', async () => {
   const h = harness()
   const port = 28195
-  const server = bridge(() => h.client, digest, { port })
+  const server = bridge(() => h.client, digest, { port, models: canonicalModels })
   await new Promise(resolve => server.listen(port, '127.0.0.1', resolve))
   try {
     const controller = new AbortController()
@@ -694,4 +696,26 @@ test('a reasoning-only assistant turn round trips into the next request', () => 
   assert.deepEqual(out.messages[1], { role: 'assistant', content: null, reasoning_content: 'why' })
   assert.throws(() => toVerifiedChat({ model: target, messages: [user, { role: 'assistant', content: null, reasoning_content: '' }, user] }, canonicalModels))
   assert.throws(() => toVerifiedChat({ model: target, messages: [user, { role: 'assistant', content: null }, user] }, canonicalModels))
+})
+
+test('the bridge serves only an explicit injected catalog and has no default model', async () => {
+  assert.throws(() => bridge(() => ({}), digest, {}), /models/)
+  assert.throws(() => createVerifier(() => ({})), /models/)
+  const ids = ['fixture-org/alpha-tee-chat', 'fixture-org/beta-e2ee-chat']
+  const h = harness(undefined, undefined, ids)
+  assert.deepEqual(JSON.parse((await h.send(payload, '/v1/models', {}, 'GET')).text).data.map(r => r.id), ids)
+  assert.equal((await h.send({ ...payload, model: target })).status, 400)
+  assert.equal(h.calls.length, 0)
+})
+
+test('the verified model list is a startup snapshot reused by every /v1/models request', async () => {
+  const h = harness()
+  let made = 0
+  const send = requester(bridge(() => { made++; return h.client }, digest, { models: canonicalModels }))
+  const lists = []
+  for (let i = 0; i < 3; i++) lists.push((await send(payload, '/v1/models', {}, 'GET')).text)
+  assert.equal(new Set(lists).size, 1)
+  assert.deepEqual(JSON.parse(lists[0]).data.map(r => r.id), canonicalModels)
+  assert.equal(made, 0)
+  assert.equal(h.calls.length, 0)
 })

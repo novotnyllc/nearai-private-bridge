@@ -7,7 +7,7 @@ This page records the offline qualification of the Linux Codex CLI through a sto
 `test/isolation/client-run.sh` runs inside a disposable Linux arm64 container started with `--network none --no-dns`, no mounts and no published ports. It reuses the U0 harness prelude from `test/isolation/u0-run.sh` for the loopback-only network namespace, per-profile uids, fresh OCX home, owner and listener checks.
 
 - Client is the official public `@openai/codex` 0.178.0 npm package, with `@openai/codex-linux-arm64` integrity `sha512-gWK0bE5DGVbjihSwp/gC60ihEdEx+Sdyth1mR8xojzFkLIjG24qP+5wKHPCm18/yYvudQKiey0z9KxC+ZsY5kQ==`. It was installed in a separate throwaway container and streamed into the offline guest as a tarball.
-- OCX is the pinned 2.100.27 install in the U0 image, running as its own uid with a fresh home on port 28141.
+- OCX is the pinned 2.100.27 install in the offline test image, running as its own uid with a fresh home on port 28141.
 - Codex runs as a separate uid with a fresh `CODEX_HOME`, no login and no OpenAI credential. Its only provider is the candidate OCX listener using the Responses wire API with `requires_openai_auth = false`.
 - OCX forwards with the `openai-chat` adapter to the production `bridge()` on port 28142. Its real translation and proof-before-release logic run, and only the NEAR client is a fake.
 
@@ -48,7 +48,7 @@ Use only nonsensitive qualification inputs until the route is verified. Keep a d
 
 ## Reproduce
 
-Run these from the repository root on an Apple silicon Mac with the `container` CLI. `$IMAGE` is a U0 image built from the same Dockerfile and inputs as `test/isolation/run-u0.zsh`. That launcher deletes its own image, so build or tag a copy first.
+Run these from the repository root on an Apple silicon Mac with the `container` CLI. `$IMAGE` is an offline test image built from the same Dockerfile and inputs as `test/isolation/run-u0.zsh`. That launcher deletes its own image, so build or tag a copy first.
 
 1. Install the pinned client in a throwaway container. This step needs network access to the public npm registry and uses no mounts or secrets.
 
@@ -67,4 +67,4 @@ Success ends with `U4_CLIENT_RESULT pass`. Any failed isolation, wire or outage 
 
 ## Not covered
 
-Codex Desktop, verified NEAR inference, image input and tool-call round trips are outside this run. Live 1214 results, including the one verified `-abliterated` exchange through the bridge, are in the [operator guide](ocx-provider.md#live-status). A separate live run of Codex CLI through OCX to NEAR returned a verified answer, also described there.
+Codex Desktop, image input and tool-call round trips are not covered by this check. A live Codex CLI run through OCX to NEAR returned a verified answer, see the [operator guide](ocx-provider.md).

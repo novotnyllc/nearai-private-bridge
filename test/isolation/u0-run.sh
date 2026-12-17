@@ -206,7 +206,7 @@ chown 1002:1002 "$RUN/candidate/.opencodex/config.json"; chmod 600 "$RUN/candida
 # Local fake provider standing in for the bridge: records method, path and whether the key matched.
 setsid setpriv --reuid=1004 --regid=1004 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all env -i PATH=/usr/local/bin:/usr/bin:/bin U0_PROFILE=fake U0_RUN="$RUN_MARKER" \
   node -e '
-const FIXTURE=["deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated"]  // synthetic mapping, not real identity
+const FIXTURE=["fixture-org/alpha-tee-chat","fixture-org/beta-e2ee-chat"]  // synthetic mapping, not real identity
 const fs=require("fs"),key=fs.readFileSync(process.argv[1]+"/key","utf8").trim(),log=process.argv[1]+"/requests.jsonl"
 require("http").createServer((q,s)=>{let b="";q.on("data",d=>b+=d);q.on("end",()=>{
   let model=null;try{model=JSON.parse(b||"{}").model??null}catch{}
@@ -257,16 +257,16 @@ echo "== U1 local fake: discovery and Chat through candidate OCX"
 before_s=$(snap)
 U1C="setpriv --reuid=1005 --regid=1005 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all env -i PATH=/usr/local/bin:/usr/bin:/bin"
 U1=$($U1C node -e '
-const base="http://127.0.0.1:"+process.argv[1], A="DeepSeek-V4.1-Flash-1214", B=A+"-abliterated"
+const base="http://127.0.0.1:"+process.argv[1], A="alpha-tee-chat", B="beta-e2ee-chat"
 const post=(p,b)=>fetch(base+p,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(b)})
 const said=(j,m)=>JSON.stringify(j).includes("ok:"+m)
 ;(async()=>{const m=await fetch(base+"/v1/models");const ids=(await m.json()).data?.map(x=>x.id)??[]
-const out={models_status:m.status,ids:ids.filter(i=>i.includes("DeepSeek")).sort()}
-const c1=await post("/v1/chat/completions",{model:"nearfake/deepseek-ai/"+B,messages:[{role:"user",content:"u1_m1"}]});out.m1=c1.status+":"+said(await c1.json().catch(()=>({})),"u1_m1")
+const out={models_status:m.status,ids:ids.filter(i=>i.startsWith("nearfake/")).sort()}
+const c1=await post("/v1/chat/completions",{model:"nearfake/fixture-org/"+A,messages:[{role:"user",content:"u1_m1"}]});out.m1=c1.status+":"+said(await c1.json().catch(()=>({})),"u1_m1")
 const c2=await post("/v1/chat/completions",{model:B,messages:[{role:"user",content:"u1_m2"}]});out.m2=c2.status+":"+said(await c2.json().catch(()=>({})),"u1_m2")
 const r=await post("/v1/responses",{model:B,input:"u1_m3",stream:false});out.m3=r.status+":"+said(await r.json().catch(()=>({})),"u1_m3")
 const n=await post("/v1/chat/completions",{model:"DeepSeek-V4.1-Flash-1017-abliterated",messages:[{role:"user",content:"u1_m5"}]});out.m5_1017=n.status+":"+said(await n.json().catch(()=>({})),"u1_m5")
-const r6=await post("/v1/chat/completions",{model:A,messages:[{role:"user",content:"u1_m6"}]});out.m6_1214=r6.status+":"+said(await r6.json().catch(()=>({})),"u1_m6")
+const r6=await post("/v1/chat/completions",{model:"DeepSeek-V4.1-Flash-1214",messages:[{role:"user",content:"u1_m6"}]});out.m6_1214=r6.status+":"+said(await r6.json().catch(()=>({})),"u1_m6")
 console.log(JSON.stringify(out))})().catch(e=>{console.log(JSON.stringify({error:e.name}));process.exit(1)})' $CAND_PORT) || true
 echo "u1 client: $U1"
 F="$RUN/fake/requests.jsonl"
@@ -275,11 +275,11 @@ echo "u1 discovery ids: $(jq -c .ids <<<"$U1")"
 [[ "$(jq -r .m5_1017 <<<"$U1")" != 200:* ]] || fail "1017 request succeeded"
 got=$(jq -c 'select(.p!="/v1/models") | [.m,.p,.auth,.model,.marker,.stream,.accepted]' "$F" | tr '\n' ' ')
 echo "fake wire posts (method,path,auth,model,marker,stream,accepted): $got"
-want='["POST","/v1/chat/completions",true,"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","u1_m1",false,true] ["POST","/v1/chat/completions",true,"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","u1_m2",false,true] ["POST","/v1/chat/completions",true,"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","u1_m3",false,true] '
+want='["POST","/v1/chat/completions",true,"fixture-org/alpha-tee-chat","u1_m1",false,true] ["POST","/v1/chat/completions",true,"fixture-org/beta-e2ee-chat","u1_m2",false,true] ["POST","/v1/chat/completions",true,"fixture-org/beta-e2ee-chat","u1_m3",false,true] '
 w1017=$(jq -c 'select(.marker=="u1_m5") | [.model,.accepted]' "$F" | tr '\n' ' ')
 echo "1017 request at fake: [${w1017}] client status $(jq -r .m5_1017 <<<"$U1")"
 [[ "$got" == "$want"'["POST","/v1/chat/completions",true,"DeepSeek-V4.1-Flash-1017-abliterated","u1_m5",false,false] ["POST","/v1/chat/completions",true,"DeepSeek-V4.1-Flash-1214","u1_m6",false,false] ' ]] || fail "U1 ordered wire mismatch"
-[[ "$(jq -c .ids <<<"$U1")" == '["nearfake/deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated"]' ]] || fail "U1 discovery IDs"
+[[ "$(jq -c .ids <<<"$U1")" == '["nearfake/fixture-org/alpha-tee-chat","nearfake/fixture-org/beta-e2ee-chat"]' ]] || fail "U1 discovery IDs"
 [[ -z "$(jq -c 'select(.p!="/v1/models" and .accepted==false and .marker!="u1_m5" and .marker!="u1_m6")' "$F")" ]] || fail "fake rejected an unexpected request"
 [[ "$(jq -c 'select(.p=="/v1/models") | [.m,.auth]' "$F" | sort -u | tr '\n' ' ')" == '["GET",true] ' ]] || fail "unexpected discovery request"
 [[ -z "$(jq -c 'select(.accepted and ((.model // "") | test("1017")))' "$F")" ]] || fail "1017 accepted on the wire"
@@ -294,7 +294,7 @@ sockets_ok || fail "candidate socket to unexpected peer"; echo "candidate socket
 U1_CHAT=true; U1_AUTH=3
 echo "== U1 no fallback when the provider listener is unavailable"
 stop_owned fake TERM; n0=$(wc -l < "$F")
-nf=$($U1C node -e 'fetch("http://127.0.0.1:"+process.argv[1]+"/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model:"DeepSeek-V4.1-Flash-1214-abliterated",messages:[{role:"user",content:"u1_m4"}]})}).then(async r=>{const t=await r.text();console.log(r.status+":"+(t.includes("ok:")?"answer":"noanswer"))}).catch(e=>console.log("err:"+e.name))' $CAND_PORT)
+nf=$($U1C node -e 'fetch("http://127.0.0.1:"+process.argv[1]+"/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model:"beta-e2ee-chat",messages:[{role:"user",content:"u1_m4"}]})}).then(async r=>{const t=await r.text();console.log(r.status+":"+(t.includes("ok:")?"answer":"noanswer"))}).catch(e=>console.log("err:"+e.name))' $CAND_PORT)
 echo "unavailable provider -> $nf"
 [[ "$nf" == "502:noanswer" ]] || fail "expected exact 502 without an answer"
 [[ "$(wc -l < "$F")" == "$n0" ]] || fail "requests recorded after provider stop"

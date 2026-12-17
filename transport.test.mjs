@@ -247,7 +247,7 @@ test("evidence policy: no side effect on import, fixed authorities only, bounded
     for (const [url, init] of [
       ["https://example.invalid/x"], ["https://nras.attestation.nvidia.com/v3/attest/gpu"],
       [jwks, { headers: { authorization: "Bearer x" } }], [jwks, { headers: { "x-api-key": "x" } }], [jwks, { headers: { "api-key": "x" } }],
-      [jwks + "?x=1"], ["https://cloud-api.near.ai/v1/models?key=x"], ["https://user:pw@api.trustedservices.intel.com/x"],
+      [jwks + "?x=1"], ["https://cloud-api.near.ai/v1/models"], ["https://cloud-api.near.ai/v1/models?key=x"], ["https://user:pw@api.trustedservices.intel.com/x"],
       ["http://api.trustedservices.intel.com/sgx/x"],
       ["https://kdsintf.amd.com/vcek/v1/Turin/crl?x=1"], ["https://kdsintf.amd.com/vcek/v1/Turin/cert_chain", { method: "POST", body: "x" }],
       ["https://kdsintf.amd.com/vcek/v1/Milan/crl"], ["https://kdsintf.amd.com/vcek/v1/Turin/ABCDEF0123456789?fmcSPL=1&blSPL=2&teeSPL=3&snpSPL=4&ucodeSPL=5"],
@@ -281,7 +281,7 @@ test("evidence policy: no side effect on import, fixed authorities only, bounded
       await assert.rejects(fetch("https://api.trustedservices.intel.com/tdx/certification/v4/tcb?fmspc=00"), { code });
     }
     evidenceRoute = "/big-chunked";
-    const big = await fetch("https://cloud-api.near.ai/v1/models");
+    const big = await fetch("https://api.trustedservices.intel.com/tdx/certification/v4/tcb?fmspc=00");
     await assert.rejects(big.arrayBuffer(), { code: "transport.response_too_large" });
     // The SDK's own NVIDIA verifier goes through the policy and is refused by it.
     evidenceRoute = "/gzip";
@@ -293,5 +293,28 @@ test("evidence policy: no side effect on import, fixed authorities only, bounded
       "GET https://nras.attestation.nvidia.com/.well-known/jwks.json identity",
       "POST https://nras.attestation.nvidia.com/v3/attest/gpu identity",
     ]);
+  } finally { s.close(); s.closeAllConnections(); }
+});
+
+test("fetchModelCatalog sends nothing when gateway verification fails", async () => {
+  const s = await serve();
+  class Unverified extends BoundedInferenceClient {
+    async fetchGatewayAttestation() { return { attestation: {}, clientBinding: { nonce: "00".repeat(32), spkiFingerprint: spki } }; }
+  }
+  const c = new Unverified({ apiKey: "sk-test", baseUrl: origin(s) + "/v1/", gatewayVerification: { includeSpkiFingerprint: true, policy: { acceptedTcbStatuses: ["UpToDate"] } } });
+  const before = hits;
+  try {
+    await assert.rejects(c.fetchModelCatalog());
+    assert.equal(hits, before);
+  } finally { s.close(); s.closeAllConnections(); }
+});
+
+test("fetchModelCatalog refuses a client without a gateway policy before any request", async () => {
+  const s = await serve();
+  const c = new BoundedInferenceClient({ apiKey: "sk-test", baseUrl: origin(s) + "/v1/", gatewayVerification: { includeSpkiFingerprint: true } });
+  const before = hits;
+  try {
+    await assert.rejects(c.fetchModelCatalog(), { code: "transport.catalog_policy" });
+    assert.equal(hits, before);
   } finally { s.close(); s.closeAllConnections(); }
 });

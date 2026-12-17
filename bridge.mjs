@@ -5,7 +5,7 @@ import { Agent, createServer, request as httpRequest } from 'node:http'
 import { connect } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { MODEL_IDS, canonicalModel, loadCatalog } from './catalog.mjs'
+import { canonicalModel, loadCatalog, proveCatalog, startupCatalog } from './catalog.mjs'
 import { checkSignedChoice, replay, toVerifiedChat } from './chat.mjs'
 import { PolicyInferenceClient } from './inference.mjs'
 import { installEvidencePolicy } from './transport.mjs'
@@ -17,8 +17,6 @@ const observerLifetimeMs = 600_000
 const receiptLifetimeMs = 60_000
 export const defaultPort = 28142
 
-// The 1214 abliterated model only. A catalog may narrow this list but never add to it.
-export const canonicalModels = MODEL_IDS
 
 // The policy client fixes the gateway, verifiers and limits, so only the credential varies.
 export function verifiedClient(apiKey) {
@@ -166,8 +164,9 @@ async function boundedAnswer(pool, payload, signal, retry, hold) {
 
 // Exact canonical models only, one shared SDK client per model, a fresh secret
 // cache_salt inside the encrypted body and a non-streaming upstream request.
-export function createVerifier(newClient, retry = { baseMs: 500, maxMs: 8_000 }, models = canonicalModels) {
-  const pools = new Map(models.filter(name => canonicalModels.includes(name)).map(name => [name, clientPool(() => newClient(name))]))
+export function createVerifier(newClient, retry = { baseMs: 500, maxMs: 8_000 }, models) {
+  if (!Array.isArray(models)) throw new Error('models')
+  const pools = new Map(models.map(name => [name, clientPool(() => newClient(name))]))
   return async function verify(payload, signal, hold = {}) {
     const pool = pools.get(payload?.model)
     if (!pool || !Array.isArray(payload.messages) || 'cache_salt' in payload) throw new Error('model')
@@ -177,13 +176,14 @@ export function createVerifier(newClient, retry = { baseMs: 500, maxMs: 8_000 },
 }
 
 export function bridge(newClient, localKeyHash, { timeoutMs = 175_000, retry = { baseMs: 500, maxMs: 8_000 },
-  models = canonicalModels, port = defaultPort, gate } = {}) {
+  models, port = defaultPort, gate } = {}) {
   if (!/^[0-9a-f]{64}$/.test(localKeyHash)) throw new Error('missing access credential')
   if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 19347 || port === 19348) throw new Error('port')
   const host = '127.0.0.1:' + port
   const expected = Buffer.from(localKeyHash, 'hex')
+  // Only an explicit, proven model list is served. There is no default model.
+  if (!Array.isArray(models)) throw new Error('models')
   const entries = models.map(m => typeof m === 'string' ? { id: m, object: 'model', owned_by: 'nearai' } : m)
-    .filter(m => canonicalModels.includes(m.id))
   const served = entries.map(m => m.id)
   const verify = createVerifier(newClient, retry, served)
   let admitted = 0
@@ -269,7 +269,7 @@ export function bridge(newClient, localKeyHash, { timeoutMs = 175_000, retry = {
       let body, payload
       try {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        if (typeof body?.model === 'string') body.model = canonicalModel(body.model) ?? body.model
+        if (typeof body?.model === 'string') body.model = canonicalModel(body.model, served) ?? body.model
         payload = toVerifiedChat(body, served)
       } catch {
         return fail(400)
@@ -418,13 +418,16 @@ if (import.meta.main && process.argv[2] === 'status') {
   try {
     if (!runtimeSafe()) throw new Error()
     installEvidencePolicy()
-    // Live public catalog through the evidence policy, before any secret is read.
-    const catalog = await loadCatalog()
     const digest = readFileSync(4, 'ascii').trim()
     closeSync(4)
     const apiKey = readFileSync(5, 'utf8').trim()
     closeSync(5)
     if (!/^[A-Za-z0-9_.=-]{24,256}$/.test(apiKey)) throw new Error()
+    // Authenticated catalog from the attested gateway, then each listed model proven before it is exposed.
+    // A warm encrypted cache skips this; every request is still checked against current policy at dispatch.
+    const catalog = await startupCatalog({ apiKey, discover: async () =>
+      proveCatalog(await loadCatalog(verifiedClient(apiKey)), id => attest(verifiedClient(apiKey), id)) })
+    if (!catalog.length) throw new Error('models')
     // The supervisor writes exactly one '1' on fd 6 after proving this listener, then closes it.
     if (!/^pipe:\[\d+\]$/.test(readlinkSync('/proc/self/fd/6'))) throw new Error('gate')
     const gate = new Promise((resolve, reject) => {

@@ -18,3 +18,5 @@ COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund && rm -rf /root/.npm && chmod -R a+rX,go-w /opt/u0
 COPY *.mjs launcher-linux.py ocx-settings.json ./
 COPY harness/ /opt/u0/harness/
+# Inputs copied from a host with umask 077 would otherwise be unreadable to the test users.
+RUN chmod -R a+rX,go-w /opt/u0
