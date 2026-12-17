@@ -1,0 +1,13 @@
+{
+  "name": "nearai",
+  "setDefault": false,
+  "provider": {
+    "adapter": "openai-chat",
+    "authMode": "key",
+    "baseUrl": "http://127.0.0.1:28142/v1",
+    "allowPrivateNetwork": true,
+    "proxy": "direct",
+    "liveModels": true,
+    "aliasTemplate": "{modelBasename}"
+  }
+}

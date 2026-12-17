@@ -1,0 +1,5 @@
+node_modules/
+launcher
+local-bearer.sha256
+local.ocx.nearai.plist
+.DS_Store
