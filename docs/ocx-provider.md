@@ -13,7 +13,7 @@ Free ports 19437 and 28142 on the Mac before you start. The guest refuses to sta
 
 ## 1. Verify the release
 
-Use only a checkout of `https://github.com/novotnyllc/nearai-private-bridge.git` whose `v0.3.0` tag is signed by the SSH key with fingerprint `SHA256:mUgy9Tf1/G9QvLPVEQ4rVNwI0hmSOSbq5EIBtg/fkns`. Get that fingerprint from a source other than the release itself. Check out exactly the tagged commit and make sure the tree has no local changes before you run anything from it. If the signature or the fingerprint doesn't match, stop.
+Use only a checkout of `https://github.com/novotnyllc/nearai-private-bridge.git` whose `v0.3.1` tag is signed by the SSH key with fingerprint `SHA256:mUgy9Tf1/G9QvLPVEQ4rVNwI0hmSOSbq5EIBtg/fkns`. Get that fingerprint from a source other than the release itself. Check out exactly the tagged commit and make sure the tree has no local changes before you run anything from it. If the signature or the fingerprint doesn't match, stop.
 
 ## 2. Start
 
@@ -80,7 +80,7 @@ Verify the target tag as in step 1 in a fresh clone, then start from that checko
 
 ## Installed endpoint
 
-For an existing OCX installation on an Apple silicon Mac, verify the release as in step 1 and skip the disposable harness. The endpoint and the harness use the same port. The endpoint expects Apple Container at `/usr/local/bin/container`, Python 3 at `/usr/bin/python3` and the NEAR key available to the login agent as `NEARAI_API_KEY`. A shell-only export does not reach launchd. Keep credentials out of source files, arguments and plists.
+For an existing OCX installation on an Apple silicon Mac, verify the release as in step 1 and skip the disposable harness. The endpoint and the harness use the same port. The endpoint expects Apple Container at `/usr/local/bin/container`, Python 3 at `/usr/bin/python3` and the NEAR key available to the login agent as `NEARAI_API_KEY`. The default plist runs `/usr/bin/python3 -I -B controller.py` directly and reads the key from `launchctl getenv NEARAI_API_KEY` on every guest boot, so rotation or removal takes effect on the next boot and no earlier value is kept. To supply the key from your login shell instead, replace the plist `ProgramArguments` with `<string>/bin/zsh</string><string>-lc</string><string>exec /usr/bin/python3 -I -B "$1" --login-key</string><string>bridge</string><string>@DIR@/controller.py</string>`. In that mode the controller takes `NEARAI_API_KEY` from its environment once at start, keeps it only in memory, never calls launchctl, and needs a service restart after the key changes. Keep credentials out of source files, arguments and plists.
 
 1. Build from the clean checkout with `container build -f endpoint/Dockerfile -t nearai-private-bridge:v0.3.0 .`. Inspect that tag with `container image inspect`. Record the full `configuration.descriptor.digest` including `sha256:`. Keep the previous image available for rollback.
 2. Create a private service directory (mode 0700). Copy `endpoint/controller.py` there. Save the image digest in `image.id`. Generate a random local bearer with 32 bytes of entropy encoded as hex. Save only the lowercase SHA-256 hex digest of its ASCII string, excluding the newline, in `bearer.sha256`. Keep these files owner-only. Retain the original bearer in the OCX credential store. Preserve it across upgrades.

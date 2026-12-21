@@ -96,15 +96,18 @@ def read_sibling(name, pattern):
     return value
 
 
+LOGIN_KEY = None  # set by main() only under --login-key; None means query launchctl on every boot
+
+
 def near_key():
-    # One attempt per boot; a missing login key fails the boot and the outer loop paces the next try.
-    key = os.environ.pop('NEARAI_API_KEY', '')
-    if not KEY_RE.fullmatch(key):
-        try:
-            key = subprocess.run(['/bin/launchctl', 'getenv', 'NEARAI_API_KEY'], env={}, stdin=subprocess.DEVNULL,
-                                 capture_output=True, text=True, timeout=10).stdout.strip()
-        except subprocess.TimeoutExpired:
-            key = ''
+    # One attempt per boot; a missing key fails the boot and the outer loop paces the next try.
+    if LOGIN_KEY:
+        return LOGIN_KEY
+    try:
+        key = subprocess.run(['/bin/launchctl', 'getenv', 'NEARAI_API_KEY'], env={}, stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        key = ''
     if not KEY_RE.fullmatch(key):
         raise RuntimeError('key unavailable')
     return key
@@ -583,7 +586,15 @@ def activate(g, current):
     return True
 
 
-def main():
+def main(argv=()):
+    global LOGIN_KEY
+    if list(argv) not in ([], ['--login-key']):
+        raise SystemExit('usage: controller.py [--login-key]')
+    key = os.environ.pop('NEARAI_API_KEY', '')  # never inherited by children; used only with --login-key
+    if argv and not KEY_RE.fullmatch(key):
+        raise SystemExit('login key unavailable')
+    LOGIN_KEY = key if argv else None
+    del key
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
     signal.signal(signal.SIGINT, lambda *_: stopping.set())
     try:
@@ -655,4 +666,4 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

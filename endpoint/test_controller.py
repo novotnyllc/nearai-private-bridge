@@ -3,7 +3,7 @@ import socket
 import subprocess
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import controller
 
@@ -456,3 +456,45 @@ class RecoveryTest(unittest.TestCase):
             self.assertIn(b'503', peer.recv(256))
             self.assertTrue(permits.acquire(False))
             self.assertEqual(guest.active, 0)
+
+
+class NearKeyTest(unittest.TestCase):
+    K1, K2 = 'a' * 30, 'b' * 30
+
+    def run_key(self, out):
+        with patch.object(controller.subprocess, 'run', return_value=Mock(stdout=out)) as run:
+            try:
+                return controller.near_key(), run
+            except RuntimeError:
+                return None, run
+
+    def test_launchctl_mode_queries_every_boot_and_keeps_nothing(self):
+        with patch.object(controller, 'LOGIN_KEY', None):
+            self.assertEqual(self.run_key(self.K1 + '\n')[0], self.K1)
+            key, run = self.run_key('\n')  # removed from launchctl
+            self.assertIsNone(key)
+            self.assertEqual(run.call_args.kwargs['env'], {})
+            self.assertEqual(self.run_key(self.K2 + '\n')[0], self.K2)
+
+    def test_login_mode_reuses_key_without_launchctl(self):
+        with patch.object(controller, 'LOGIN_KEY', self.K1):
+            for _ in range(2):
+                key, run = self.run_key('')
+                self.assertEqual(key, self.K1)
+                run.assert_not_called()
+
+    def test_main_mode_selection_and_env_pop(self):
+        with patch.dict(controller.os.environ, {'NEARAI_API_KEY': self.K1}), patch.object(controller, 'LOGIN_KEY', None):
+            with self.assertRaises(SystemExit), patch.object(controller, 'launchd_socket', side_effect=SystemExit('x')), \
+                    patch.object(controller, 'write_file'):
+                controller.main(['--login-key'])
+            self.assertEqual(controller.LOGIN_KEY, self.K1)
+            self.assertNotIn('NEARAI_API_KEY', controller.os.environ)
+        with patch.dict(controller.os.environ, {'NEARAI_API_KEY': self.K1}), patch.object(controller, 'LOGIN_KEY', None):
+            with self.assertRaises(SystemExit), patch.object(controller, 'launchd_socket', side_effect=SystemExit('x')), \
+                    patch.object(controller, 'write_file'):
+                controller.main([])
+            self.assertIsNone(controller.LOGIN_KEY)
+            self.assertNotIn('NEARAI_API_KEY', controller.os.environ)
+        with self.assertRaises(SystemExit):
+            controller.main(['--bogus'])
