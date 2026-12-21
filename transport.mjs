@@ -3,8 +3,9 @@
 // diagnostics, refuses non-identity or oversized responses before the SDK reads the body, and
 // caps the streamed body. A response it did not observe is refused.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { writeFileSync } from "node:fs";
 import diagnostics from "node:diagnostics_channel";
-import { AttestationClient, InferenceClient, verifyGatewayAttestation } from "@nearai/inference-sdk/node";
+import { AttestationClient, InferenceClient, VerificationError, verifyGatewayAttestation } from "@nearai/inference-sdk/node";
 
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const GATEWAY_GET_TIMEOUT_MS = 30_000;
@@ -13,7 +14,21 @@ const TESTED_OPENSSL = "3.5.9";
 const als = new AsyncLocalStorage();
 let installed = false;
 
-function refuse(code) { const e = new Error(code); e.code = code; return e; }
+export class PolicyRefusal extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+  }
+}
+
+const refuse = code => new PolicyRefusal(code);
+const transportError = code => Object.assign(new Error(code), { code });
+
+// Coalesce connection failures. Only a separate credential-free TLS check can trigger recovery.
+function checkRoute(error) {
+  if (error?.name === "AbortError" || error?.code === "ABORT_ERR") return;
+  try { writeFileSync("/run/nearai-catalog/check-route", "", { flag: "wx", mode: 0o600 }); } catch {}
+}
 
 function tlsGroup(socket) {
   const info = typeof socket?.getEphemeralKeyInfo === "function" ? socket.getEphemeralKeyInfo() : null;
@@ -30,9 +45,12 @@ function onRequest({ request }) {
   if (!call) return;
   if (call.request === undefined) {
     call.request = request;
+    request.once("error", error => {
+      if (!call.observed && (!call.error || call.error.code === "transport.timeout")) checkRoute(error);
+    });
     // Gateway lookups are GETs. Bound the whole exchange, body included, even if a signal is ignored.
     if (request.method === "GET") {
-      const timer = setTimeout(() => { call.error ??= refuse("transport.timeout"); request.destroy(call.error); }, GATEWAY_GET_TIMEOUT_MS);
+      const timer = setTimeout(() => { call.error ??= transportError("transport.timeout"); request.destroy(call.error); }, GATEWAY_GET_TIMEOUT_MS);
       request.once("close", () => clearTimeout(timer));
     }
     return;
@@ -108,6 +126,17 @@ class BoundedAttestationClient extends AttestationClient {
   }
 }
 
+export async function catalogText(response) {
+  if (response.status !== 200 || response.headers.has("content-range") || response.headers.has("link")) {
+    await response.body?.cancel();
+    const error = response.status === 200 ? refuse("transport.catalog_partial")
+      : transportError("transport.catalog_status");
+    error.status = response.status;
+    throw error;
+  }
+  return response.text();
+}
+
 export class BoundedInferenceClient extends InferenceClient {
   #attestation;
   #origin;
@@ -141,8 +170,7 @@ export class BoundedInferenceClient extends InferenceClient {
     }
     const response = await this.createGatewayFetch(spki)(new URL("models", this.baseUrl),
       { method: "GET", headers: this.createCompletionHeaders(new Headers()) });
-    if (response.status !== 200) { await response.body?.cancel(); throw refuse("transport.catalog_status"); }
-    return response.text();
+    return catalogText(response);
   }
 
   createPinnedTlsFetch(spkiFingerprint) {
@@ -175,25 +203,69 @@ function amdKdsAllowed(url, method) {
   const spl = /^\/vcek\/v1\/Turin\/[0-9a-f]{16}$/.test(url.pathname) ? AMD_VCEK_QUERY.exec(url.search) : null;
   return spl !== null && spl.slice(1).every((n) => Number(n) <= 255);
 }
+// RC1 drops failed replicas, and a CPU failure can settle a replica before its GPU requests.
+const evidenceChecks = new AsyncLocalStorage();
+export async function observeGpuThrottling(verify) {
+  const throttled = Promise.withResolvers();
+  const cancel = new AbortController();
+  const checks = [];
+  let refusal, transient;
+  function observe(pending, gpu) {
+    checks.push(pending.then(response => {
+      if (!gpu || response.ok) return;
+      const { status } = response;
+      if (status === 429) {
+        throttled.resolve();
+        cancel.abort();
+        return;
+      }
+      // Match RC1's NRAS and JWKS retry classification before aggregation loses the error.
+      const retryable = status === 408 || status >= 500;
+      const error = new VerificationError({ code: gpu, details: { reason: "http_status", status }, retryable });
+      if (retryable) transient ??= error;
+      else refusal ??= error;
+    }, cause => {
+      if (cause instanceof PolicyRefusal) refusal ??= cause;
+      else if (gpu && !cancel.signal.aborted) {
+        transient ??= new VerificationError({ code: gpu, details: { reason: "transport" }, retryable: true }, { cause });
+      }
+    }));
+  }
+  const work = evidenceChecks.run({ observe, signal: cancel.signal }, async () => {
+    let result, failure;
+    try { result = await verify(); } catch (error) { failure = error; }
+    // The SDK can start more lookups after the first throttle. Drain after verification settles.
+    for (const check of checks) await check;
+    if (refusal) throw refusal;
+    if (failure && failure.code !== "candidate_unverified") throw failure;
+    if (transient) throw transient;
+    if (failure) throw failure;
+    return result;
+  });
+  return Promise.race([work, throttled.promise.then(() => {
+    const drained = work.then(() => {}, () => {});
+    throw Object.assign(new Error("GPU throttled"), { status: 429, drained });
+  })]);
+}
+
 let evidencePolicy = false;
 
 export function installEvidencePolicy() {
   installTransportGuard();
   if (evidencePolicy) return;
   const standardFetch = globalThis.fetch;
-  globalThis.fetch = async function evidenceFetch(input, init) {
-    let request;
-    try { request = new Request(input, init); } catch { throw refuse("transport.evidence_denied"); }
-    const url = new URL(request.url);
-    const allowed = EVIDENCE_RULES.some(([o, m, p]) => url.origin === o && request.method === m && (p === null || (url.pathname === p && url.search === ""))) || amdKdsAllowed(url, request.method);
-    if (!allowed || url.username || url.password || request.headers.has("authorization") || request.headers.has("cookie") || ["proxy-authorization", "api-key", "x-api-key"].some((h) => request.headers.has(h))) {
-      throw refuse("transport.evidence_denied");
-    }
+  async function evidenceFetch(request, url, cancellation) {
     const headers = new Headers(request.headers);
     headers.set("accept-encoding", "identity");
     const body = request.method === "GET" ? undefined : await request.arrayBuffer();
+    cancellation?.throwIfAborted();
+    const signals = [request.signal, AbortSignal.timeout(EVIDENCE_TIMEOUT_MS)];
+    if (cancellation) signals.push(cancellation);
     const response = await standardFetch(url, { method: request.method, headers, body, redirect: "manual", credentials: "omit",
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(EVIDENCE_TIMEOUT_MS)]) });
+      signal: AbortSignal.any(signals) }).catch(error => {
+        if (!request.signal.aborted && !cancellation?.aborted) checkRoute(error);
+        throw error;
+      });
     const coding = (response.headers.get("content-encoding") ?? "identity").trim().toLowerCase();
     const length = response.headers.get("content-length");
     let error;
@@ -203,6 +275,22 @@ export function installEvidencePolicy() {
     if (error) { await response.body?.cancel(); throw error; }
     return new Response(response.body === null ? null : capBody(response.body, {}),
       { status: response.status, statusText: response.statusText, headers: response.headers });
+  }
+  globalThis.fetch = async function guardedFetch(input, init) {
+    let request;
+    try { request = new Request(input, init); } catch { throw refuse("transport.evidence_denied"); }
+    const url = new URL(request.url);
+    const allowed = EVIDENCE_RULES.some(([o, m, p]) => url.origin === o && request.method === m && (p === null || (url.pathname === p && url.search === ""))) || amdKdsAllowed(url, request.method);
+    if (!allowed || url.username || url.password || request.headers.has("authorization") || request.headers.has("cookie") || ["proxy-authorization", "api-key", "x-api-key"].some((h) => request.headers.has(h))) {
+      throw refuse("transport.evidence_denied");
+    }
+    const scope = evidenceChecks.getStore();
+    const gpu = url.origin === "https://nras.attestation.nvidia.com" &&
+      (request.method === "POST" ? "gpu.nras_request_failed" : "gpu.jwks_request_failed");
+    // RC1 shares in-flight CPU collateral between verifications. Only cancel private GPU lookups.
+    const pending = evidenceFetch(request, url, gpu ? scope?.signal : undefined);
+    scope?.observe(pending, gpu);
+    return pending;
   };
   evidencePolicy = true;
 }

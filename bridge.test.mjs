@@ -3,7 +3,11 @@ import assert from 'node:assert/strict'
 import { generateKeyPairSync, createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
-import { verifiedClient, bridge, runtimeSafe, createVerifier, defaultPort, watchStatus, statusEvent, gateOpens } from './bridge.mjs'
+import { ApiError, AttestationClient, InferenceClient, VerificationError } from '@nearai/inference-sdk/node'
+import { verifiedClient, bridge, discoverCatalog, upstreamStatus, runtimeSafe, createVerifier, defaultPort, watchStatus, statusEvent, gateOpens } from './bridge.mjs'
+import { withCompleteSetPolicy } from './inference.mjs'
+import { installEvidencePolicy, observeGpuThrottling, PolicyRefusal } from './transport.mjs'
+import { proveCatalog } from './catalog.mjs'
 import { toVerifiedChat, replay } from './chat.mjs'
 
 // Explicit offline test catalog; production discovers and proves models at startup.
@@ -28,7 +32,7 @@ function harness(timeoutMs, retry = { baseMs: 1, maxMs: 2 }, models = canonicalM
   const node = { signingPublicKey: 'test', gpuEvidence: 'verified', tcbStatus: 'UpToDate' }
   const gateway = { tlsBinding: { kind: 'attested' }, tcbStatus: 'UpToDate' }
   const proof = { id: 'chat-1', signatureKind: 'provider_tee', attestations: [node], signature: { signedText: target + ':request:response' } }
-  const completion = { model: target, id: proof.id, created: 100, usage: { total_tokens: 10 },
+  const completion = { model: target, id: proof.id, created: 100, usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
     choices: [{ message: { role: 'assistant', content: 'result_sentinel' }, finish_reason: 'stop' }] }
   const client = {
     verify: async () => ({ gateway, models: [node] }),
@@ -42,16 +46,18 @@ function harness(timeoutMs, retry = { baseMs: 1, maxMs: 2 }, models = canonicalM
 
 function requester(server, port = defaultPort) {
   return (body = payload, path = '/v1/chat/completions', headers = {}, method = 'POST') => {
-    const request = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+    const bytes = Buffer.from(JSON.stringify(body))
+    const request = Object.assign(Readable.from([bytes]), {
       method, url: path,
-      headers: { host: '127.0.0.1:' + port, 'content-type': 'application/json', authorization: 'Bearer ' + localKey, ...headers }
+      headers: { host: '127.0.0.1:' + port, 'content-type': 'application/json', 'content-length': String(bytes.length),
+        authorization: 'Bearer ' + localKey, ...headers }
     })
     const response = Object.assign(new EventEmitter(), {
       status: 200, headers: {}, setHeader(key, value) { this.headers[key] = value },
       writeHead(status, headers = {}) { this.status = status; Object.assign(this.headers, headers) }
     })
     return new Promise(resolve => {
-      response.end = (text, done) => { resolve({ status: response.status, text, headers: response.headers }); done?.() }
+      response.end = (text, done) => { resolve({ status: response.status, text, headers: response.headers }); done?.(); response.emit('finish') }
       server.emit('request', request, response)
     })
   }
@@ -159,15 +165,51 @@ test('verified replies replay as Chat JSON or SSE ending in [DONE], one non-stre
   const rows = r.text.trim().split('\n\n').slice(0, -1).map(row => JSON.parse(row.slice(6)))
   assert.deepEqual(rows[0].choices[0].delta.tool_calls[0], { index: 0, ...sampleCall })
   assert.equal(rows[0].choices[0].delta.reasoning_content, 'why')
-  assert.deepEqual(rows.at(-1).usage, { total_tokens: 10 })
+  assert.deepEqual(rows.at(-1).usage, h.completion.usage)
   const plain = JSON.parse((await h.send({ ...payload, stream: false })).text)
   assert.deepEqual(plain.choices[0].message.tool_calls, [sampleCall])
   assert.equal(h.calls.length, 2)
   h.calls.forEach(c => { assert.equal(c.stream, false); assert.match(c.cache_salt, /^[A-Za-z0-9_-]{43}$/) })
-  assert.notEqual(h.calls[0].cache_salt, h.calls[1].cache_salt)
+  assert.equal(h.calls[0].cache_salt, h.calls[1].cache_salt)
   const h2 = harness()
   h2.completion.choices[0].finish_reason = 'length'
   assert.equal(JSON.parse((await h2.send({ ...payload, stream: false })).text).choices[0].finish_reason, 'length')
+})
+
+test('OCX can offer coding tools alongside blocked functions but cannot select a blocked one', async () => {
+  const h = harness()
+  const blocked = ['web_search', 'image_gen', 'tool_search', 'mcp__example__lookup'].map(name => ({ type: 'function', function: { name } }))
+  const mixed = { ...payload, tools: [...payload.tools, ...blocked], tool_choice: 'auto', reasoning_effort: 'medium' }
+  assert.equal((await h.send(mixed)).status, 200)
+  assert.deepEqual(h.calls[0].tools.map(t => t.function.name), ['mock_lookup'])
+  assert.equal((await h.send({ ...mixed, tool_choice: blocked[0] })).status, 400)
+  assert.equal((await h.send({ ...mixed, tools: blocked })).status, 400)
+  assert.equal((await h.send({ ...mixed, tools: [...payload.tools, { type: 'function', function: { name: '' } }] })).status, 400)
+  assert.equal(h.calls.length, 1)
+})
+
+test('a signed stop with one forced tool call replays as tool_calls only for the selected function', async () => {
+  const h = harness()
+  const tool_choice = { type: 'function', function: { name: 'mock_lookup' } }
+  const otherTool = { type: 'function', function: { name: 'other_lookup' } }
+  const request = { ...payload, tools: [...payload.tools, otherTool], tool_choice }
+  const choice = h.completion.choices[0]
+  choice.message = { role: 'assistant', content: null, tool_calls: [sampleCall] }
+
+  const plain = await h.send({ ...request, stream: false })
+  assert.equal(plain.status, 200)
+  assert.deepEqual(JSON.parse(plain.text).choices[0], { index: 0, message: choice.message, finish_reason: 'tool_calls' })
+  const stream = await h.send(request)
+  assert.match(stream.text, /"finish_reason":"tool_calls"/)
+  assert.equal(choice.finish_reason, 'stop')
+  assert.deepEqual(h.calls[0].tool_choice, tool_choice)
+  for (const selection of ['auto', 'required', 'none', otherTool])
+    assert.equal((await h.send({ ...request, tool_choice: selection })).status, 422)
+  choice.finish_reason = 'length'
+  assert.equal((await h.send(request)).status, 422)
+  choice.finish_reason = 'stop'
+  choice.message.tool_calls.push({ ...sampleCall, id: 'def' })
+  assert.equal((await h.send(request)).status, 422)
 })
 
 test('tool choice is enforced on signed output', async () => {
@@ -182,7 +224,8 @@ test('tool choice is enforced on signed output', async () => {
   assert.equal((await h.send({ ...payload, parallel_tool_calls: false })).status, 422)
 })
 
-test('four simultaneous requests share one client per model, keep their own receipts and a fifth is refused', async () => {
+test('concurrent requests share one client per model and keep their own receipts', async t => {
+  t.mock.method(process, 'availableMemory', () => 1024 ** 3)
   for (const order of [ids => ids, ids => ids.toReversed()]) {
     const h = harness()
     const gates = new Map()
@@ -194,16 +237,15 @@ test('four simultaneous requests share one client per model, keep their own rece
     }
     h.client.verifyResponse = async id => { await gates.get(id).promise; return { ...h.proof, id } }
     let settled = 0
-    const results = Array.from({ length: 4 }, (_, i) =>
+    const results = Array.from({ length: 16 }, (_, i) =>
       h.send({ ...payload, stream: false, messages: [{ role: 'user', content: 'prompt-' + i }] }).then(r => { settled++; return r }))
     const deadline = Date.now() + 2000
-    while (gates.size < 4 && Date.now() < deadline) await tick()
-    assert.equal((await h.send({ ...payload, stream: false })).status, 503)
-    assert.equal(sends, 4)
+    while (gates.size < results.length && Date.now() < deadline) await tick()
+    assert.equal(sends, results.length)
     const ids = order([...gates.keys()])
     for (const id of ids.slice(0, -1)) gates.get(id).resolve()
     for (let i = 0; i < 5; i++) await tick()
-    assert.equal(settled, 3)
+    assert.equal(settled, results.length - 1)
     assert.equal(h.stats.clears, 0)
     gates.get(ids.at(-1)).resolve()
     const responses = await Promise.all(results)
@@ -255,11 +297,18 @@ test('overload, 409 and ambiguous failures after a send are never resent and ans
 test('a pending receipt is retried only as a lookup on the same client and completion', async () => {
   const h = harness()
   const seen = []
-  h.client.verifyResponse = async id => { seen.push(id); if (seen.length < 3) throw receiptError(seen.length === 1 ? 404 : 503); return h.proof }
+  h.client.verifyResponse = async id => {
+    seen.push(id)
+    if (seen.length === 1) throw Object.assign(new Error(), { name: 'ApiError', failure: { code: 'api.completion_signature_unavailable' } })
+    if (seen.length === 2) throw Object.assign(new Error(), { name: 'ApiError', retryable: true,
+      failure: { code: 'api.transport_failed', details: { resource: 'completion_signature' } } })
+    if (seen.length < 6) throw receiptError([404, 500, 503][seen.length - 3])
+    return h.proof
+  }
   assert.equal((await h.send({ ...payload, stream: false })).status, 200)
-  assert.deepEqual(seen, ['chat-1', 'chat-1', 'chat-1'])
+  assert.deepEqual(seen, Array(6).fill('chat-1'))
   assert.equal(h.calls.length, 1)
-  for (const [error, lookups] of [[receiptError(503), 3], [receiptError(503, 'model_attestation'), 1],
+  for (const [error, lookups] of [[receiptError(400), 1], [receiptError(503, 'model_attestation'), 1],
     [Object.assign(new Error('prompt_sentinel'), { name: 'VerificationError', status: 503 }), 1]]) {
     const g = harness()
     let count = 0
@@ -272,7 +321,8 @@ test('a pending receipt is retried only as a lookup on the same client and compl
   }
 })
 
-test('cancelled work keeps its admission slot and receipt records until it settles', async () => {
+test('cancelled work retains its receipts without blocking new requests', async t => {
+  t.mock.method(process, 'availableMemory', () => 1024 ** 3)
   const h = harness(30)
   const pending = Promise.withResolvers()
   const verify = h.client.verify
@@ -281,13 +331,164 @@ test('cancelled work keeps its admission slot and receipt records until it settl
   try {
     const cancelled = await Promise.all(Array.from({ length: 4 }, () => h.send()))
     cancelled.forEach(r => assert.equal(r.status, 422))
-    assert.equal((await h.send()).status, 503)
     assert.equal(h.stats.clears, 0)
     h.client.verify = verify
-    pending.resolve(await verify())
-    for (let i = 0; i < 10; i++) await tick()
-    assert.equal(h.calls.length, 0)
     assert.equal((await h.send({ ...payload, stream: false })).status, 200)
+    assert.equal(h.stats.clears, 1)
+    pending.resolve(await verify())
+    await tick()
+    assert.equal(h.calls.length, 1)
+    assert.equal(h.stats.clears, 2)
+  } finally {
+    clearTimeout(guard)
+  }
+})
+
+test('queued disconnects release their place and never send, active cancellation reaches the SDK', async t => {
+  t.mock.method(process, 'availableMemory', () => 1)
+  const h = harness()
+  const pending = Promise.withResolvers()
+  const responses = []
+  h.server.prependListener('request', (_, res) => responses.push(res))
+  let signal
+  const send = h.client.chat.completions.create
+  h.client.chat.completions.create = async (body, options) => {
+    if (!signal) {
+      signal = options.signal
+      await pending.promise
+      signal.throwIfAborted()
+    }
+    return send(body)
+  }
+  const active = h.send()
+  await tick()
+  const waiting = h.send()
+  assert.equal((await h.send()).status, 503)
+  responses[1].emit('close')
+  assert.equal((await waiting).status, 503)
+  const next = h.send()
+  responses[0].emit('close')
+  assert.equal(signal.aborted, true)
+  await active
+  assert.equal(h.calls.length, 0)
+  assert.equal(h.stats.clears, 0)
+  pending.resolve()
+  assert.equal((await next).status, 200)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.stats.clears, 2)
+})
+
+test('uploads enforce the body limit with and without a declared length', async () => {
+  const h = harness()
+  const large = String(16 * 1024 * 1024 + 1)
+  assert.equal((await h.send(payload, undefined, { 'content-length': large })).status, 413)
+  const chunked = { 'content-length': undefined }
+  assert.equal((await h.send({ ...payload, extra: 'x'.repeat(Number(large)) }, undefined, chunked)).status, 413)
+  assert.equal((await h.send(payload, undefined, chunked)).status, 200)
+  assert.equal(h.calls.length, 1)
+})
+
+test('queued HTTP uploads drain before execution and disconnected clients never reach the SDK', async t => {
+  t.mock.method(process, 'availableMemory', () => 1)
+  const h = harness()
+  const pending = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  h.client.verifyResponse = async () => { started.resolve(); await pending.promise; return h.proof }
+  await new Promise(resolve => h.server.listen(0, '127.0.0.1', resolve))
+  try {
+    const active = h.send()
+    await within(started.promise, 2000)
+    function post(size) {
+      const uploaded = Promise.withResolvers()
+      const closed = Promise.withResolvers()
+      h.server.prependOnceListener('request', (req, res) => {
+        req.once('end', uploaded.resolve)
+        res.once('close', () => closed.resolve(res.writableFinished))
+      })
+      const result = Promise.withResolvers()
+      const client = httpRequest({ host: '127.0.0.1', port: h.server.address().port,
+        method: 'POST', path: '/v1/chat/completions', agent: false,
+        headers: { host: '127.0.0.1:' + defaultPort, 'content-type': 'application/json', authorization: 'Bearer ' + localKey }
+      }, res => { res.resume(); res.once('end', () => result.resolve(res.statusCode)) })
+      client.on('error', error => result.resolve(error.code))
+      client.end(JSON.stringify({ ...payload, messages: [{ role: 'user', content: 'x'.repeat(size) }] }))
+      return { client, uploaded: uploaded.promise, closed: closed.promise, result: result.promise }
+    }
+    for (const size of [100, 456247, 969247]) {
+      const waiting = post(size)
+      await within(waiting.uploaded, 2000)
+      waiting.client.destroy()
+      assert.equal(await within(waiting.closed, 2000), false)
+    }
+    const live = post(969247)
+    await within(live.uploaded, 2000)
+    assert.equal((await h.send()).status, 503)
+    assert.equal(h.calls.length, 1)
+    pending.resolve()
+    assert.equal((await active).status, 200)
+    assert.equal(await within(live.result, 2000), 200)
+    assert.deepEqual(h.calls.map(body => body.messages[0].content.length), ['prompt_sentinel'.length, 969247])
+    assert.equal((await h.send()).status, 200)
+  } finally {
+    pending.resolve()
+    h.server.closeAllConnections()
+    await new Promise(resolve => h.server.close(resolve))
+  }
+})
+
+test('socket EOF cancels before a simultaneous receipt releases the permit', async t => {
+  t.mock.method(process, 'availableMemory', () => 1)
+  const h = harness()
+  const pending = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  h.client.verifyResponse = async () => { started.resolve(); await pending.promise; return h.proof }
+  await new Promise(resolve => h.server.listen(0, '127.0.0.1', resolve))
+  try {
+    const active = h.send()
+    await within(started.promise, 2000)
+    const uploaded = Promise.withResolvers()
+    const closed = Promise.withResolvers()
+    h.server.prependOnceListener('request', (req, res) => {
+      req.once('end', uploaded.resolve)
+      req.socket.once('end', pending.resolve)
+      res.once('close', closed.resolve)
+    })
+    const waiting = httpRequest({ host: '127.0.0.1', port: h.server.address().port,
+      method: 'POST', path: '/v1/chat/completions', agent: false,
+      headers: { host: '127.0.0.1:' + defaultPort, 'content-type': 'application/json', authorization: 'Bearer ' + localKey }
+    })
+    waiting.on('error', () => {})
+    waiting.end(JSON.stringify(payload))
+    await within(uploaded.promise, 2000)
+    waiting.destroy()
+    assert.equal((await within(active, 2000)).status, 200)
+    await within(closed.promise, 2000)
+    assert.equal(h.calls.length, 1)
+    assert.equal((await h.send()).status, 200)
+  } finally {
+    pending.resolve()
+    h.server.closeAllConnections()
+    await new Promise(resolve => h.server.close(resolve))
+  }
+})
+
+test('waiting for capacity respects the deadline even when SDK work is still pending', async t => {
+  t.mock.method(process, 'availableMemory', () => 1)
+  const h = harness(30)
+  const pending = Promise.withResolvers()
+  const verify = h.client.verify
+  h.client.verify = () => pending.promise
+  const guard = setTimeout(() => {}, 1000)
+  try {
+    const [active, queued] = await Promise.all([h.send(), h.send()])
+    assert.equal(active.status, 422)
+    assert.equal(queued.status, 503)
+    h.client.verify = verify
+    pending.resolve(await verify())
+    await tick()
+    assert.equal(h.calls.length, 0)
+    assert.equal(h.stats.clears, 1)
+    assert.equal((await h.send()).status, 200)
   } finally {
     clearTimeout(guard)
   }
@@ -336,20 +537,21 @@ test('Chat validation refuses unknown inputs, remote content, unmatched tools an
   for (const bad of [
     { model: target, messages: [] }, { model: target, messages: [user], previous_response_id: 'r' },
     { model: target, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://x' } }] }] },
-    { model: target, messages: [{ role: 'developer', content: 'x' }] },
+    { model: target, messages: [{ role: 'unknown', content: 'x' }] },
     { model: target, messages: [user, { role: 'tool', tool_call_id: 'nope', content: 'r' }] },
     { model: target, messages: [user, { role: 'assistant', content: null, tool_calls: [call] }, user] },
     { model: target, messages: [user, { role: 'assistant', content: 'a' }] },
     { model: target, messages: [user], tools: [{ type: 'function', function: { name: 'x', parameters: 'bad' } }] },
     { model: target, messages: [user], tool_choice: { type: 'function', function: { name: 'lookup' } } },
-    { model: target, messages: [user], max_tokens: 0 }, { model: target, messages: [user], max_tokens: 1e9 },
+    { model: target, messages: [user], max_tokens: 0 }, { model: target, messages: [user], max_tokens: 2 ** 53 },
+    { ...payload, reasoning_effort: { effort: 'medium' } }, { ...payload, reasoning_effort: ' ' },
     { model: target, messages: [user], stream_options: { include_usage: true } }
   ]) assert.throws(() => toVerifiedChat(bad, canonicalModels))
-  const result = { id: 'c1', created: 1, model: target, usage: { total_tokens: 3, secret: 'x' }, extra: 'x',
+  const result = { id: 'c1', created: 1, model: target, usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3, secret: 'x' }, extra: 'x',
     choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'a', other: 'x' } }] }
   const json = JSON.parse(replay(result, false))
   assert.deepEqual(json.choices[0].message, { role: 'assistant', content: 'a' })
-  assert.deepEqual(json.usage, { total_tokens: 3 })
+  assert.deepEqual(json.usage, { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 })
   assert.equal(json.extra, undefined)
 })
 
@@ -362,6 +564,14 @@ test('bare canonical names resolve to full IDs, 1017 stays refused and catalog m
   for (const model of ['DeepSeek-V4.1-Flash-1017-abliterated', 'deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated', 'deepseek-ai/DeepSeek-V4.1-Flash'])
     assert.equal((await h.send({ ...payload, model })).status, 400)
   assert.equal(h.calls.length, 1)
+})
+
+test('reasoning effort reaches the SDK unchanged, including new upstream levels', async () => {
+  for (const reasoning_effort of ['medium', 'future-level']) {
+    const h = harness()
+    assert.equal((await h.send({ ...payload, reasoning_effort })).status, 200)
+    assert.equal(h.calls[0].reasoning_effort, reasoning_effort)
+  }
 })
 
 test('a reasoning-only answer is preserved', async () => {
@@ -491,20 +701,21 @@ test('simultaneous dispatches get distinct IDs and their own ordered stages', as
   for (const id of ids) assert.deepEqual(w.events.filter(e => e.dispatch === id).map(e => e.stage), fullStages)
 })
 
-test('status observers are bounded, dropped when slow and never delay verification', async () => {
+test('slow and closed status observers do not delay other subscribers or verification', async t => {
+  t.mock.method(process, 'availableMemory', () => 1024 ** 3)
   const h = harness()
-  const watchers = Array.from({ length: 4 }, () => subscribe(h.server))
+  const watchers = Array.from({ length: 12 }, () => subscribe(h.server))
   assert.ok(watchers.every(w => w.response.status === 200))
-  assert.equal(subscribe(h.server).response.status, 503)
   watchers[0].response.writableLength = 1e6
   assert.equal((await h.send({ ...payload, stream: false })).status, 200)
   assert.equal(watchers[0].response.destroyed, true)
   assert.equal(watchers[0].events.length, 0)
   assert.equal(watchers[1].events.length, 5)
   watchers[1].close()
-  assert.equal(subscribe(h.server).response.status, 200)
-  assert.equal(subscribe(h.server).response.status, 200)
-  assert.equal(subscribe(h.server).response.status, 503)
+  assert.equal((await h.send({ ...payload, stream: false })).status, 200)
+  assert.equal(watchers[1].events.length, 5)
+  assert.ok(watchers.slice(2).every(w => w.events.length === 10))
+  for (const watcher of watchers) watcher.close()
 })
 
 test('CPU type comes only from the verified proof attestations', async () => {
@@ -534,7 +745,7 @@ test('a timed out response never reports verified even if its proof arrives late
   }
 })
 
-import { createServer as createPlainServer } from 'node:http'
+import { createServer as createPlainServer, request as httpRequest } from 'node:http'
 import { createHmac } from 'node:crypto'
 
 test('status events follow a fixed schema and only expected values are copied', () => {
@@ -595,6 +806,65 @@ test('the status reader proves the listener on the same connection before sendin
       fake.closeAllConnections()
       await new Promise(resolve => fake.close(resolve))
     }
+  }
+})
+
+test('cutover signals a gap, reproves the new socket and leaves accepted chats alone', async () => {
+  const h = harness()
+  const next = harness()
+  const listener = createPlainServer()
+  const sockets = new Map()
+  const challenges = new Set()
+  let active = h.server
+  await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve))
+  const port = listener.address().port
+  listener.on('request', (req, res) => {
+    req.headers.host = '127.0.0.1:' + defaultPort
+    const challenge = req.headers['x-ocx-nearai-challenge']
+    if (challenge) {
+      assert.equal(req.headers.authorization, undefined)
+      challenges.add(challenge)
+      sockets.set(req.socket, active)
+      if (challenges.size === 2) return res.writeHead(503, { connection: 'close' }).end()
+    } else assert.equal(sockets.get(req.socket), active)
+    active.emit('request', req, res)
+  })
+  const control = new AbortController()
+  const first = Promise.withResolvers(), second = Promise.withResolvers()
+  const signals = [], events = []
+  const reading = (async () => {
+    for await (const event of watchStatus({ bearer: localKey, port, signal: control.signal,
+      onReady() {
+        signals.push('ready')
+        if (active === h.server) first.resolve()
+        else second.resolve()
+      }, onGap() { signals.push('gap') } })) {
+      events.push(event.stage)
+      if (event.stage === 'delivered') break
+    }
+  })()
+  try {
+    await within(first.promise, 2000)
+    const pending = Promise.withResolvers(), started = Promise.withResolvers()
+    h.client.chat.completions.create = () => { started.resolve(); return pending.promise }
+    const reply = h.send()
+    await within(started.promise, 2000)
+    active = next.server
+    h.server.emit('retire')
+    pending.resolve(h.completion)
+    assert.equal((await reply).status, 200)
+    await within(second.promise, 2000)
+    assert.equal((await next.send()).status, 200)
+    await within(reading, 2000)
+    assert.deepEqual(signals, ['ready', 'gap', 'ready'])
+    assert.equal(sockets.size, 3)
+    assert.equal(challenges.size, 3)
+    assert.deepEqual(events.slice(-fullStages.length), fullStages)
+    assert.equal(events.filter(stage => stage === 'delivered').length, 1)
+  } finally {
+    control.abort()
+    listener.closeAllConnections()
+    await new Promise(resolve => listener.close(resolve))
   }
 })
 
@@ -708,7 +978,7 @@ test('the bridge serves only an explicit injected catalog and has no default mod
   assert.equal(h.calls.length, 0)
 })
 
-test('the verified model list is a startup snapshot reused by every /v1/models request', async () => {
+test('ordinary model reads reuse the current verified snapshot', async () => {
   const h = harness()
   let made = 0
   const send = requester(bridge(() => { made++; return h.client }, digest, { models: canonicalModels }))
@@ -718,4 +988,595 @@ test('the verified model list is a startup snapshot reused by every /v1/models r
   assert.deepEqual(JSON.parse(lists[0]).data.map(r => r.id), canonicalModels)
   assert.equal(made, 0)
   assert.equal(h.calls.length, 0)
+})
+
+test('standalone verifiers isolate caches, survive SDK retirement and never forward caller keys', async () => {
+  const h = harness(undefined, undefined, [target, other])
+  const first = { ...payload, prompt_cache_key: 'local_sentinel' }
+  for (const request of [first, first, payload, { ...payload, prompt_cache_key: 'other' }, { ...first, model: other }, first]) {
+    h.completion.model = request.model
+    h.proof.signature.signedText = request.model + ':request:response'
+    h.node.gpuEvidence = h.calls.length === 1 && h.stats.made.length === 1 ? 'missing' : 'verified'
+    if (h.node.gpuEvidence === 'missing') {
+      assert.equal((await h.send(request)).status, 422)
+      h.node.gpuEvidence = 'verified'
+    }
+    assert.equal((await h.send(request)).status, 200)
+  }
+  const [a, b, c, d, e, f] = h.calls.map(r => r.cache_salt)
+  assert.equal(a, b)
+  assert.equal(b, f)
+  assert.equal(new Set([a, c, d, e]).size, 4)
+  assert.doesNotMatch(JSON.stringify(h.calls), /prompt_cache_key|local_sentinel/)
+  const next = harness()
+  await next.send(first)
+  assert.notEqual(next.calls[0].cache_salt, a)
+})
+
+test('production prefix reuse survives restart and stops when either credential changes', async () => {
+  const h = harness()
+  async function fresh(apiKey, bearer, prompt_cache_key) {
+    const hash = createHash('sha256').update(bearer).digest('hex')
+    const send = requester(bridge(() => h.client, hash, { models: canonicalModels, apiKey }))
+    const r = await send({ ...payload, prompt_cache_key }, undefined, { authorization: 'Bearer ' + bearer })
+    assert.equal(r.status, 200)
+    const salt = h.calls.at(-1).cache_salt
+    assert.match(salt, /^[A-Za-z0-9_-]{43}$/)
+    assert.doesNotMatch(r.text, new RegExp(salt + '|provider_sentinel|local_sentinel'))
+    return salt
+  }
+  const key = 'provider_sentinel'
+  const first = await fresh(key, localKey)
+  assert.equal(await fresh(key, localKey), first)
+  const keyed = await fresh(key, localKey, 'local_sentinel')
+  assert.equal(await fresh(key, localKey, 'local_sentinel'), keyed)
+  assert.equal(new Set([first, keyed, await fresh(key + '2', localKey), await fresh(key, 'cd'.repeat(32))]).size, 4)
+  assert.doesNotMatch(JSON.stringify(h.calls), /provider_sentinel|local_sentinel/)
+})
+
+test('Chat and Responses token details survive verified JSON and SSE exactly once', async () => {
+  const h = harness()
+  const base = { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 }
+  const expected = { ...base, prompt_tokens_details: { cached_tokens: 80 }, completion_tokens_details: { reasoning_tokens: 10 } }
+  for (const usage of [expected, { ...base, prompt_cache_hit_tokens: 80, prompt_cache_miss_tokens: 20, reasoning_tokens: 10 },
+    { input_tokens: 100, output_tokens: 20, total_tokens: 120, input_tokens_details: { cached_tokens: 80, raw: 'secret' },
+      output_tokens_details: { reasoning_tokens: 10 } }]) {
+    h.completion.usage = { ...usage, extra: 'secret' }
+    assert.deepEqual(JSON.parse((await h.send({ ...payload, stream: false })).text).usage, expected)
+    const stream = await h.send({ ...payload, stream_options: { include_usage: true } })
+    const chunks = stream.text.trim().split('\n\n').slice(0, -1).map(row => JSON.parse(row.slice(6)))
+    assert.deepEqual(chunks.filter(c => c.usage).map(c => c.usage), [expected])
+    assert.doesNotMatch((await h.send()).text, /usage/)
+  }
+  for (const missing of [null, undefined]) {
+    h.completion.usage = { ...base, prompt_cache_hit_tokens: missing, reasoning_tokens: missing }
+    assert.deepEqual(JSON.parse((await h.send({ ...payload, stream: false })).text).usage, base)
+  }
+  h.completion.usage = { ...base, prompt_cache_hit_tokens: 0, reasoning_tokens: 0 }
+  const zero = JSON.parse((await h.send({ ...payload, stream: false })).text).usage
+  assert.equal(zero.prompt_tokens_details.cached_tokens, 0)
+  assert.equal(zero.completion_tokens_details.reasoning_tokens, 0)
+  h.completion.usage = { input_tokens: 100, output_tokens: 20, prompt_cache_miss_tokens: 20 }
+  assert.deepEqual(JSON.parse((await h.send({ ...payload, stream: false })).text).usage,
+    { prompt_tokens: 100, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 80 } })
+  delete h.completion.usage
+  assert.doesNotMatch((await h.send({ ...payload, stream_options: { include_usage: true } })).text, /usage/)
+})
+
+test('incomplete or contradictory usage never turns a verified answer into a partial measurement', async () => {
+  const h = harness()
+  const base = { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 }
+  for (const conflict of [
+    { input_tokens: 99 }, { output_tokens: 21 }, { prompt_tokens: undefined }, { completion_tokens: null },
+    { total_tokens: 121 }, { total_tokens: '120' }, { prompt_tokens: 2 ** 53 },
+    { prompt_cache_hit_tokens: 97, prompt_cache_miss_tokens: 10 }, { prompt_cache_miss_tokens: '20' },
+    { cached_tokens: 101 }, { prompt_cache_miss_tokens: 101 }, { reasoning_tokens: 21 },
+    { input_tokens_details: { cached_tokens: 80 }, prompt_tokens_details: { cached_tokens: 81 } },
+    { completion_tokens_details: { reasoning_tokens: 5 }, output_tokens_details: { reasoning_tokens: 4 } },
+    ...[-1, 1.1, 2 ** 53, '12', {}].map(cached_tokens => ({ cached_tokens }))
+  ]) {
+    h.completion.usage = { ...base, ...conflict }
+    const json = JSON.parse((await h.send({ ...payload, stream: false })).text)
+    assert.equal(json.choices[0].message.content, 'result_sentinel')
+    assert.ok(!('usage' in json))
+    const stream = await h.send({ ...payload, stream_options: { include_usage: true } })
+    assert.match(stream.text, /result_sentinel/)
+    assert.doesNotMatch(stream.text, /usage/)
+    assert.ok(stream.text.endsWith('data: [DONE]\n\n'))
+  }
+})
+
+test('OCX native and translated text controls pass through without changing ordering', async () => {
+  const h = harness(undefined, undefined, [{ id: target, context_length: 1000000 }])
+  const controls = { stop: ['done'], seed: 0, temperature: 0, top_p: 0.8, frequency_penalty: -1, presence_penalty: 2,
+    response_format: { type: 'json_schema', json_schema: { name: 'record', schema: { type: 'object' }, strict: true } } }
+  const messages = [{ role: 'developer', content: 'policy' }, ...payload.messages,
+    { role: 'assistant', content: 'ok', reasoning: 'a', reasoning_content: 'a' }, ...payload.messages]
+  const r = await h.send({ ...payload, ...controls, messages, n: 1, store: false, tools: [], max_completion_tokens: 100000 })
+  assert.equal(r.status, 200)
+  assert.equal(r.headers.connection, 'close')
+  const [body] = h.calls
+  for (const [k, v] of Object.entries(controls)) assert.deepEqual(body[k], v)
+  assert.equal(body.max_tokens, 100000)
+  assert.equal(body.tools, undefined)
+  assert.deepEqual(body.messages, [{ role: 'system', content: 'policy' }, ...payload.messages,
+    { role: 'assistant', content: 'ok', reasoning_content: 'a' }, ...payload.messages])
+  for (const bad of [{ stop: [''] }, { frequency_penalty: 3 }, { presence_penalty: '1' }, { max_tokens: null },
+    { max_tokens: 1000001 }, { max_tokens: 1, max_completion_tokens: 1 }, { seed: 1.5 }, { n: 2 }, { store: true },
+    { response_format: { type: 'json_schema', json_schema: { name: 't', schema: [] } } }, { prompt_cache_key: 5 },
+    { messages: [{ role: 'assistant', content: 'ok', reasoning: 'a', reasoning_content: 'b' }, ...payload.messages] },
+    ...['audio', 'logit_bias', 'logprobs', 'metadata', 'modalities', 'prediction', 'top_logprobs', 'user', 'service_tier',
+      'provider', 'thinking', 'thinking_budget', 'cache_salt', 'unknown'].map(key => ({ [key]: 'private' }))]) {
+    assert.equal((await h.send({ ...payload, ...bad })).status, 400)
+  }
+  assert.equal(h.calls.length, 1)
+})
+
+test('truncation carries usage even for required calls and never executes partial tools', async () => {
+  const h = harness()
+  h.completion.choices[0] = { finish_reason: 'length', message: { role: 'assistant', content: null } }
+  const request = { ...payload, tool_choice: 'required', stream: false }
+  const reply = JSON.parse((await h.send(request)).text)
+  assert.equal(reply.choices[0].finish_reason, 'length')
+  assert.equal(reply.usage.total_tokens, 10)
+  h.completion.choices[0].message.tool_calls = [sampleCall]
+  assert.equal((await h.send(request)).status, 422)
+})
+
+test('stage-specific failures keep sensitive diagnostics private and never invite a resend', async () => {
+  for (const status of [400, 401, 402, 403, 404, 409, 422, 429, 500, 503]) {
+    const h = harness()
+    h.client.chat.completions.create = async () => { throw Object.assign(new Error('private_sentinel'), { status }) }
+    const r = await h.send()
+    const { error } = JSON.parse(r.text)
+    assert.ok(error.message.includes('inference_http_' + status))
+    assert.equal(error.retryable, false)
+    assert.doesNotMatch(r.text, /sentinel/)
+    assert.equal(r.headers['x-should-retry'], 'false')
+    if (status === 402) assert.equal(error.type, 'payment_required')
+    if (status === 429) assert.equal(error.code, 'rate_limit_exceeded')
+  }
+})
+
+test('a blocked writer retains its permit until the deadline closes it', async t => {
+  t.mock.method(process, 'availableMemory', () => 1)
+  const h = harness(80)
+  const started = Promise.withResolvers()
+  const guard = setTimeout(() => {}, 1000)
+  try {
+    h.server.prependOnceListener('request', (_, res) => {
+      const end = res.end
+      res.end = () => { res.headersSent = true; started.resolve() }
+      res.destroy = () => { res.emit('close'); end('closed') }
+    })
+    const first = h.send()
+    await started.promise
+    const queued = h.send()
+    await tick()
+    assert.equal(h.calls.length, 1)
+    assert.equal((await first).text, 'closed')
+    assert.equal((await queued).status, 200)
+  } finally {
+    clearTimeout(guard)
+  }
+})
+
+test('expired incomplete upload is destroyed before any send', async () => {
+  const h = harness(30)
+  const guard = setTimeout(() => {}, 1000)
+  try {
+    let upload
+    h.server.prependOnceListener('request', req => {
+      upload = req
+      req.complete = false
+      req._read = () => {}
+    })
+    assert.equal((await h.send()).status, 422)
+    assert.equal(upload.destroyed, true)
+    assert.equal(h.calls.length, 0)
+  } finally {
+    clearTimeout(guard)
+  }
+})
+
+test('RC1 wrapping a local report refusal cannot trigger another check or send', async () => {
+  const h = harness(500)
+  let checks = 0
+  class MalformedReport extends InferenceClient {
+    createGatewayFetch() {
+      return async () => { checks++; return new Response('{') }
+    }
+    createVerificationState(model) {
+      const api = new AttestationClient({ apiKey: 'test', fetch: this.createGatewayFetch() })
+      return api.fetchModelAttestations({ model, keyMode: 'ephemeral' })
+    }
+  }
+  const client = new (withCompleteSetPolicy(MalformedReport))({ apiKey: 'test' })
+  h.client.verify = model => client.verify(model)
+  const r = await h.send()
+  assert.equal(r.status, 422)
+  assert.match(r.text, /attestation_report_malformed/)
+  assert.equal(checks, 1)
+  assert.equal(h.calls.length, 0)
+})
+
+test('RC1 wrapping a transport refusal ends receipt lookup without replay', async () => {
+  const h = harness(500)
+  let checks = 0
+  const api = new AttestationClient({ apiKey: 'test', fetch: async () => {
+    checks++
+    throw new Error('private', { cause: new PolicyRefusal('transport.content_encoding') })
+  } })
+  h.client.verifyResponse = completionId => api.fetchCompletionSignature({ completionId })
+  const r = await h.send()
+  assert.equal(r.status, 422)
+  assert.match(r.text, /receipt_transport_content_encoding/)
+  assert.doesNotMatch(r.text, /private|sentinel/)
+  assert.equal(r.headers['x-should-retry'], 'false')
+  assert.equal(checks, 1)
+  assert.equal(h.calls.length, 1)
+})
+
+test('only transient SDK evidence failures retry before a single send', async () => {
+  const h = harness()
+  const original = h.client.verify
+  const errors = [
+    new Error('private', { cause: new ApiError({ code: 'api.transport_failed', details: { resource: 'model_attestation', reason: 'request' }, retryable: true }) }),
+    new ApiError({ code: 'api.transport_failed', details: { resource: 'gateway_attestation', reason: 'request' }, retryable: true },
+      { cause: Object.assign(new Error('timeout'), { code: 'transport.timeout' }) }),
+    new VerificationError({ code: 'gpu.nras_request_failed', details: { reason: 'transport' }, retryable: true }),
+    new ApiError({ code: 'api.http_status', details: { resource: 'model_attestation', status: 503 }, retryable: true })
+  ]
+  h.client.verify = async () => {
+    if (errors.length) throw errors.shift()
+    return original()
+  }
+  assert.equal((await h.send()).status, 200)
+  assert.equal(h.calls.length, 1)
+  for (const [error, reason] of [
+    [new VerificationError({ code: 'gpu.attestation_rejected', details: { source: 'nras' } }), 'gpu_attestation_rejected'],
+    [Object.assign(new Error('private'), { code: 'candidate_unverified' }), 'candidate_unverified'],
+    [new ApiError({ code: 'api.http_status', details: { resource: 'model_attestation', status: 429 }, retryable: true }), 'http_429'],
+    [Object.assign(new Error('private'), { code: 'private' }), 'failed']
+  ]) {
+    let attempts = 0
+    h.client.verify = async () => { attempts++; throw error }
+    const r = await h.send()
+    assert.ok(r.text.includes('attestation_' + reason))
+    assert.doesNotMatch(r.text, /private/)
+    assert.equal(attempts, 1)
+    assert.equal(h.calls.length, 1)
+  }
+})
+
+test('confirmed GPU evidence throttling returns 429 without retrying or submitting', async () => {
+  for (const code of ['gpu.nras_request_failed', 'gpu.jwks_request_failed']) {
+    const h = harness(500)
+    let checks = 0
+    h.client.verify = async () => {
+      if (++checks > 1) throw new Error('unexpected retry')
+      throw new Error('private', { cause: new VerificationError({ code,
+        details: { reason: 'http_status', status: 429 }, retryable: true }) })
+    }
+    const response = await h.send()
+    assert.equal(response.status, 429)
+    assert.equal(JSON.parse(response.text).error.code, 'rate_limit_exceeded')
+    assert.match(response.text, /attestation_http_429/)
+    assert.doesNotMatch(response.text, /private/)
+    assert.equal(checks, 1)
+    assert.equal(h.calls.length, 0)
+  }
+})
+
+test('GPU failures survive RC1 aggregation and a throttle drains unfinished work', { timeout: 3000 }, async t => {
+  const nonce = '00'.repeat(32)
+  const candidate = { nonce, signer: { signingAlgo: 'ed25519', signingAddress: nonce }, intelQuote: 'invalid',
+    nvidiaPayload: JSON.stringify({ nonce, arch: 'HOPPER', evidence_list: [] }) }
+  let counts, throttle, stalled, respond
+  t.mock.method(globalThis, 'fetch', (url, init) => respond(init))
+  respond = async ({ method }) => {
+    if (++counts[method] === 1) return new Response(null, { status: 503 })
+    if (method !== throttle) return stalled.promise
+    await tick()
+    return new Response(null, { status: 429 })
+  }
+  installEvidencePolicy()
+  class MixedReplicas extends InferenceClient {
+    createVerificationState(model) {
+      return this.verifyModelAttestations({ model, signal: new AbortController().signal, transport: {
+        fetchModelMetadata: async () => ({ providerType: 'vllm', attestationSupported: true }),
+        fetchModelAttestations: async () => ({ clientBinding: { nonce }, attestations: [candidate, candidate] })
+      } })
+    }
+  }
+  for (throttle of ['POST', 'GET']) {
+    counts = { GET: 0, POST: 0 }
+    stalled = Promise.withResolvers()
+    const h = harness(500)
+    const client = new (withCompleteSetPolicy(MixedReplicas))({ apiKey: 'test' })
+    h.client.verify = model => client.verify(model)
+    try {
+      const r = await h.send()
+      assert.equal(r.status, 429)
+      assert.match(r.text, /attestation_http_429/)
+      assert.deepEqual(counts, { GET: 2, POST: 2 })
+      assert.equal(h.calls.length, 0)
+    } finally {
+      stalled.resolve(new Response(null, { status: 503 }))
+    }
+  }
+
+  const jwks = 'https://nras.attestation.nvidia.com/.well-known/jwks.json'
+  const nras = 'https://nras.attestation.nvidia.com/v3/attest/gpu'
+  const sibling = Promise.withResolvers(), verifier = Promise.withResolvers()
+  let siblingSignal, lateError, drained = false
+  respond = async ({ method, signal }) => {
+    if (method === 'GET') return new Response(null, { status: 429 })
+    siblingSignal = signal
+    return sibling.promise
+  }
+  const observed = observeGpuThrottling(async () => {
+    void fetch(nras, { method: 'POST', body: '{}' })
+    await tick()
+    await fetch(jwks)
+    await verifier.promise
+    lateError = await fetch(jwks).catch(error => error)
+    throw new PolicyRefusal('candidate_unverified')
+  })
+  const throttleError = await observed.catch(error => error)
+  assert.equal(throttleError.status, 429)
+  assert.equal(siblingSignal.aborted, true)
+  const completion = throttleError.drained.then(() => { drained = true })
+  await tick()
+  assert.equal(drained, false)
+  verifier.resolve()
+  await tick()
+  assert.equal(drained, false)
+  assert.equal(lateError?.name, 'AbortError')
+  sibling.resolve(new Response(null, { status: 503 }))
+  await completion
+
+  // A GPU throttle cannot abort shared CPU collateral that an unrelated check still needs.
+  const collateral = Promise.withResolvers()
+  let shared, cpuSignal
+  respond = async ({ signal }) => {
+    if (cpuSignal) return new Response(null, { status: 429 })
+    cpuSignal = signal
+    return collateral.promise
+  }
+  const first = observeGpuThrottling(async () => {
+    shared = fetch('https://kdsintf.amd.com/vcek/v1/Turin/crl')
+    await fetch(jwks)
+    await shared
+  })
+  const second = observeGpuThrottling(() => shared)
+  const limited = await first.catch(error => error)
+  assert.equal(limited.status, 429)
+  assert.equal(cpuSignal.aborted, false)
+  collateral.resolve(new Response('shared'))
+  assert.equal(await (await second).text(), 'shared')
+  await limited.drained
+
+  for (const status of [503, undefined]) {
+    const h = harness(500)
+    respond = async () => {
+      if (!status) throw new TypeError('network loss')
+      return new Response(null, { status })
+    }
+    const verified = h.client.verify
+    let attempts = 0
+    h.client.verify = () => ++attempts > 1 ? verified() : observeGpuThrottling(async () => {
+      await Promise.allSettled([Promise.resolve('verified replica'), fetch(jwks)])
+      throw new PolicyRefusal('candidate_unverified')
+    })
+    assert.equal((await h.send()).status, 200)
+    assert.equal(attempts, 2)
+    assert.equal(h.calls.length, 1)
+  }
+})
+
+test('attestation backoff stops at the original deadline without a submission', async () => {
+  const h = harness(30, { baseMs: 100, maxMs: 100 })
+  let checks = 0
+  h.client.verify = async () => {
+    checks++
+    throw new ApiError({ code: 'api.transport_failed', details: { resource: 'model_attestation', reason: 'request' }, retryable: true })
+  }
+  assert.match((await h.send()).text, /attestation_timeout/)
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.equal(checks, 1)
+  assert.equal(h.calls.length, 0)
+})
+
+test('a queued bare name cannot switch providers on refresh', async t => {
+  t.mock.method(process, 'availableMemory', () => 1)
+  const h = harness()
+  const receipt = Promise.withResolvers()
+  const waiting = Promise.withResolvers()
+  h.client.verifyResponse = () => { waiting.resolve(); return receipt.promise }
+  const model = target.split('/')[1]
+  const send = requester(bridge(() => h.client, digest, { models: canonicalModels,
+    discover: async () => [{ id: 'replacement/' + model }] }))
+  const active = send()
+  await waiting.promise
+  const queued = send({ ...payload, model })
+  await tick()
+  const refreshed = await send(payload, '/v1/models', { 'cache-control': 'no-cache' }, 'GET')
+  receipt.resolve(h.proof)
+  assert.equal(refreshed.status, 200)
+  assert.equal((await active).status, 200)
+  assert.equal((await queued).status, 400)
+  assert.equal(h.calls.length, 1)
+})
+
+test('one authenticated refresh replaces routes without interrupting a pending receipt', async () => {
+  const h = harness()
+  const discovery = Promise.withResolvers()
+  const receipt = Promise.withResolvers()
+  const waiting = Promise.withResolvers()
+  h.client.verifyResponse = () => { waiting.resolve(); return receipt.promise }
+  let reads = 0
+  const send = requester(bridge(() => h.client, digest, { models: canonicalModels,
+    discover: async previous => {
+      assert.deepEqual(previous, canonicalModels)
+      reads++
+      return discovery.promise
+    } }))
+  const list = headers => send(payload, '/v1/models', headers, 'GET')
+  const headers = { 'cache-control': 'no-cache' }
+  assert.equal((await list({ ...headers, authorization: '' })).status, 403)
+  assert.equal(reads, 0)
+  const active = send()
+  await waiting.promise
+  const refreshes = [list(headers), list(headers)]
+  assert.equal(reads, 1)
+  assert.equal(JSON.parse((await list()).text).data[0].id, target)
+  discovery.resolve([{ id: other, context_length: 100 }])
+  for (const result of await Promise.all(refreshes)) assert.equal(JSON.parse(result.text).data[0].id, other)
+  assert.equal((await send()).status, 400)
+  receipt.resolve(h.proof)
+  assert.equal((await active).status, 200)
+  h.completion.model = other
+  h.proof.signature.signedText = other + ':request:response'
+  assert.equal((await send({ ...payload, model: other, max_tokens: 101 })).status, 400)
+  assert.equal((await send({ ...payload, model: other })).status, 200)
+  assert.equal(h.calls.length, 2)
+})
+
+test('failed or empty refresh keeps the last snapshot, a later refresh can succeed', async () => {
+  const h = harness()
+  let reads = 0
+  const send = requester(bridge(() => h.client, digest, { models: canonicalModels, discover: async () => {
+    if (++reads === 1) throw new Error('private_sentinel')
+    return reads === 2 ? [] : [{ id: target, context_length: 400 }]
+  } }))
+  const refresh = () => send(payload, '/v1/models', { 'cache-control': 'no-cache' }, 'GET')
+  for (let i = 0; i < 2; i++) {
+    const result = await refresh()
+    assert.equal(result.status, 503)
+    assert.doesNotMatch(result.text, /sentinel/)
+    assert.equal((await send()).status, 200)
+  }
+  assert.equal(JSON.parse((await refresh()).text).data[0].context_length, 400)
+  assert.equal((await send()).status, 200)
+  assert.equal(new Set(h.calls.map(c => c.cache_salt)).size, 1)
+})
+
+test('a failed guest cache write cannot publish routes that would roll back on restart', async () => {
+  const h = harness()
+  const apiKey = 'provider_sentinel'
+  let saved
+  const send = requester(bridge(() => h.client, digest, { models: canonicalModels, apiKey,
+    discover: async () => [{ id: other }],
+    writeCatalog: (path, next, key) => {
+      assert.equal(key, apiKey)
+      const retry = saved !== undefined
+      saved = next
+      return retry
+    } }))
+  const list = headers => send(payload, '/v1/models', headers, 'GET')
+  const refresh = () => list({ 'cache-control': 'no-cache' })
+  const rejected = await refresh()
+  assert.equal(rejected.status, 503)
+  assert.match(rejected.text, /catalog_write_failed/)
+  assert.equal(JSON.parse((await list()).text).data[0].id, target)
+  assert.equal((await send()).status, 200)
+  assert.equal((await send({ ...payload, model: other })).status, 400)
+  assert.deepEqual(JSON.parse((await refresh()).text).data, saved)
+  assert.equal(saved[0].id, other)
+  assert.equal((await send()).status, 400)
+})
+
+test('refresh stops proof scheduling and peer retries on GPU throttling, keeping the old routes', async () => {
+  const h = harness()
+  const calls = []
+  let peer
+  const send = requester(bridge(() => h.client, digest, { models: [target, other], discover: previous =>
+    proveCatalog([{ id: other }, { id: target }, { id: 'new/model' }], (id, signal) => {
+      calls.push(id)
+      if (id === other) {
+        peer = signal
+        return new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+      }
+      throw new VerificationError({ code: 'gpu.jwks_request_failed',
+        details: { reason: 'http_status', status: 429 }, retryable: true })
+    }, { concurrency: 2, previous, statusOf: upstreamStatus })
+  }))
+  const response = await send(payload, '/v1/models', { 'cache-control': 'no-cache' }, 'GET')
+  assert.equal(response.status, 429)
+  assert.match(response.text, /catalog_proof_incomplete/)
+  assert.deepEqual(calls, [other, target])
+  assert.equal(peer.aborted, true)
+  assert.equal((await send()).status, 200)
+})
+
+test('cold discovery rejects SDK throttling and transport loss but can exclude an unsupported model', async () => {
+  const h = harness()
+  const unsupported = 'org/unsupported'
+  const data = [other, target, unsupported].map(id => ({ id, input_modalities: ['text'], output_modalities: ['text'] }))
+  h.client.fetchModelCatalog = () => JSON.stringify({ data })
+  const verify = h.client.verify
+  let failure
+  h.client.verify = async id => {
+    if (id === unsupported) throw new ApiError({ code: 'api.http_status', details: { resource: 'model_attestation', status: 404 } })
+    if (id === target && failure) throw new Error('wrapped', { cause: failure })
+    return verify()
+  }
+  const discover = previous => discoverCatalog(() => h.client, previous)
+  failure = new VerificationError({ code: 'gpu.jwks_request_failed', details: { reason: 'http_status', status: 429 }, retryable: true })
+  await assert.rejects(discover(), error => upstreamStatus(error.cause) === 429)
+  failure = new ApiError({ code: 'api.transport_failed', details: { resource: 'model_attestation', reason: 'request' }, retryable: true })
+  await assert.rejects(discover(), /incomplete catalog/)
+  failure = new VerificationError({ code: 'gpu.jwks_request_failed', details: { reason: 'http_status', status: 404 } })
+  await assert.rejects(discover(), /incomplete catalog/)
+  failure = new PolicyRefusal('candidate_unverified')
+  await assert.rejects(discover(), /incomplete catalog/)
+  failure = undefined
+  assert.deepEqual((await discover()).map(m => m.id), [other, target])
+  data.shift()
+  assert.deepEqual((await discover([other, target])).map(m => m.id), [target])
+  assert.equal(h.calls.length, 0)
+})
+
+test('throttled refreshes return immediately and share held proofs until settlement', async () => {
+  const h = harness()
+  const held = Promise.withResolvers()
+  let recovered = false, reads = 0
+  const send = requester(bridge(() => h.client, digest, { models: canonicalModels, discover: previous => {
+    reads++
+    return proveCatalog([{ id: other }, { id: target }], id => {
+      if (recovered) return
+      if (id === other) return held.promise
+      throw { status: 429 }
+    }, { concurrency: 2, previous })
+  } }))
+  const list = headers => send(payload, '/v1/models', headers, 'GET')
+  const refresh = () => list({ 'cache-control': 'no-cache' })
+  for (let i = 0; i < 4; i++) assert.equal((await refresh()).status, 429)
+  assert.equal(reads, 1)
+  assert.deepEqual(JSON.parse((await list()).text).data.map(m => m.id), [target])
+  held.resolve()
+  await tick()
+  recovered = true
+  assert.deepEqual(JSON.parse((await refresh()).text).data.map(m => m.id), [other, target])
+  assert.equal(reads, 2)
+})
+
+test('a throttled check holds the refresh reservation through nested SDK cleanup', async () => {
+  const pending = Promise.withResolvers()
+  let reads = 0
+  const h = harness()
+  const send = requester(bridge(() => h.client, digest, { models: canonicalModels, discover: previous => {
+    reads++
+    return proveCatalog([{ id: target }], () => {
+      if (reads === 1) throw Object.assign(new Error('busy'), { status: 429, drained: pending.promise })
+    }, { previous })
+  } }))
+  const refresh = () => send(payload, '/v1/models', { 'cache-control': 'no-cache' }, 'GET')
+  for (let i = 0; i < 4; i++) assert.equal((await refresh()).status, 429)
+  assert.equal(reads, 1)
+  pending.resolve()
+  await tick()
+  assert.equal((await refresh()).status, 200)
+  assert.equal(reads, 2)
 })

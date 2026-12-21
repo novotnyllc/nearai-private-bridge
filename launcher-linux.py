@@ -58,7 +58,7 @@ def proven(digest):
             conn.settimeout(0.5)
             raw = b''
             while True:
-                if stop_at is not None or time.monotonic() > deadline:
+                if stop_at is not None or child.poll() is not None or time.monotonic() > deadline:
                     return False
                 try:
                     chunk = conn.recv(4096)
@@ -114,7 +114,7 @@ def main():
     # Allows rebinding over TIME_WAIT connections; Linux still refuses a second live listener.
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(('127.0.0.1', PORT))
-    sock.listen(64)
+    sock.listen()
     listener = sock.detach()
     if listener != 3:
         os.dup2(listener, 3)

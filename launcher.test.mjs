@@ -20,6 +20,7 @@ let auth = ''
 createReadStream(null, { fd: 6 }).on('data', d => { auth += d }).on('end', () => writeFileSync('auth-' + process.pid, auth))
 seen.push({ authFd, digest, secretSha: createHash('sha256').update(secret).digest('hex'), argv: process.argv.slice(2), env: Object.keys(process.env).sort(), pid: process.pid, ppid: process.ppid })
 writeFileSync('seen.json', JSON.stringify(seen))
+if (existsSync('exit-before-listen')) process.exit(1)
 const key = existsSync('bad-proof') || (existsSync('fail-reproof') && seen.length > 1) ? Buffer.alloc(32) : Buffer.from(digest, 'hex')
 if (existsSync('hang-reproof') && seen.length > 1) process.on('SIGTERM', () => {})
 const server = createServer((req, res) => {
@@ -86,6 +87,19 @@ test('keeps the bound socket across a bridge restart and verifies again', async 
   assert.equal(l.out().match(/ready/g).length, 1)
   process.kill(-l.child.pid)
   await l.exited
+})
+
+test('a failed cold discovery releases the supervisor without waiting for a dead verifier', async () => {
+  await portFree()
+  const l = launch({ flags: ['exit-before-listen'] })
+  const guard = setTimeout(() => process.kill(-l.child.pid), 5000)
+  try {
+    assert.equal(await l.exited, 1)
+    assert.equal(l.out(), '')
+    await portFree()
+  } finally {
+    clearTimeout(guard)
+  }
 })
 
 test('refuses a wrong proof, a non-pipe secret and a malformed digest without releasing', async () => {

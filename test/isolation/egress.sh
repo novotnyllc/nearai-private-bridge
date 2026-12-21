@@ -9,6 +9,25 @@ fail() { echo "EGRESS_REFUSE: $*" >&2; exit 70; }
 HOSTS=(cloud-api.near.ai nras.attestation.nvidia.com api.trustedservices.intel.com certificates.trustedservices.intel.com kdsintf.amd.com)
 VERIFIER=2001 CANDIDATE=2002
 
+as() { local u=$1; shift; setpriv --reuid=$u --regid=$u --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp "$@"; }
+check_tls() {
+  for h in "${HOSTS[@]}"; do
+    as $VERIFIER node -e '
+    process.exitCode = 1;
+    const s = require("node:tls").connect({ host: process.argv[1], servername: process.argv[1], port: 443, timeout: 15000 }, () => {
+      console.log("tls", process.argv[1], s.authorized ? "authorized" : "UNAUTHORIZED", s.getProtocol(), JSON.stringify(s.getEphemeralKeyInfo()));
+      done = true; process.exitCode = s.authorized ? 0 : 1; s.destroy(); });
+    let done = false; // a reset after a completed handshake does not change the result
+    s.on("timeout", () => { if (!done) { console.log("tls timeout"); process.exitCode = 75; } s.destroy(); });
+    s.on("error", (e) => { if (!done) { console.log("tls error", e.code); process.exitCode = 75; } });' "$h" || return $?
+  done
+}
+
+if [[ "${1:-}" == --check ]]; then
+  check_tls || exit $?
+  exit 0
+fi
+
 # One DNS resolution before the policy, IPv4 only, then files-only lookup.
 pins=(); : > /tmp/hosts.pinned
 for h in "${HOSTS[@]}"; do
@@ -40,7 +59,6 @@ nftc() { nft -j list counter inet egress "$1" | node -e 'let s="";process.stdin.
 echo "pinned: $(tr '\n' ';' < /tmp/hosts.pinned)"
 [[ "$(nft list chain inet egress out | grep -c 'policy drop')" == 1 ]] || fail "default drop missing"
 
-as() { local u=$1; shift; setpriv --reuid=$u --regid=$u --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp "$@"; }
 probe() { # uid host port -> ok/blocked
   as "$1" node -e '
     const s = require("node:net").connect({ host: process.argv[1], port: +process.argv[2], family: 4, timeout: 3000 });
@@ -62,16 +80,7 @@ echo "isolation: candidate_denied $c0->$c1 dns_denied $d0->$d1 other_denied $o0-
 
 # TLS only to evidence endpoints: handshake, report, close. No HTTP request is sent.
 v0=$(nftc verifier_pinned)
-for h in nras.attestation.nvidia.com api.trustedservices.intel.com certificates.trustedservices.intel.com kdsintf.amd.com; do
-  as $VERIFIER node -e '
-    const s = require("node:tls").connect({ host: process.argv[1], servername: process.argv[1], port: 443, timeout: 15000 }, () => {
-      console.log("tls", process.argv[1], s.authorized ? "authorized" : "UNAUTHORIZED", s.getProtocol(), JSON.stringify(s.getEphemeralKeyInfo()));
-      done = true; process.exitCode = s.authorized ? 0 : 1; s.end(); });
-    let done = false; // a reset after a completed handshake does not change the result
-    s.on("timeout", () => { if (!done) { console.log("tls timeout"); process.exitCode = 1; } s.destroy(); });
-    s.on("error", (e) => { if (!done) { console.log("tls error", e.code); process.exitCode = 1; } });' "$h" || fail "tls to $h"
-done
-
+check_tls || fail "pinned TLS"
 v1=$(nftc verifier_pinned); c2=$(nftc candidate_denied)
 echo "verifier_pinned $v0->$v1, candidate_denied $c1->$c2"
 [[ "$c2" == "$c1" ]] || fail "candidate traffic during live stage"

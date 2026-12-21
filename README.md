@@ -2,7 +2,7 @@
 
 This project lets OpenCodex (OCX) and Codex CLI talk to NEAR AI models that run in a trusted execution environment (TEE). Each request is encrypted end to end to an attested model worker, and an answer is released only after the worker's signed receipt is verified.
 
-Everything runs inside a disposable Linux guest started with Apple Container on a Mac. Nothing is installed on the Mac. The only file kept there is an encrypted cache of the model list.
+Apple Container runs the verifier in a Linux guest on a Mac. The disposable harness runs OCX inside the guest and saves an encrypted model catalog on the host. The optional [launchd endpoint](docs/ocx-provider.md#installed-endpoint) connects an existing OCX installation to the guest over loopback.
 
 **Start here:** [operator guide](docs/ocx-provider.md).
 
@@ -32,7 +32,8 @@ The verifier offers the text models that NEAR's authenticated model list returns
 
 ## Limits
 
-- Codex Desktop, image input and tool-call round trips haven't been tested.
+- Text and supported function calls only. See the [request and response contract](docs/bridge-contract.md) for the limits and checks.
+- The bridge reports provider cache reads when available. A hit does not guarantee a billing discount.
 - The status stream shows what the verifier did, but nothing ties an event to a specific prompt in your app.
 - TLS group and attestation age aren't observed, so status reports them as unknown.
 

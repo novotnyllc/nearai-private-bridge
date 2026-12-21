@@ -13,7 +13,7 @@ import { createHash, X509Certificate } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { syncBuiltinESMExports } from "node:module";
 import { AttestationClient } from "@nearai/inference-sdk/node";
-import { BoundedInferenceClient } from "./transport.mjs";
+import { BoundedInferenceClient, catalogText } from "./transport.mjs";
 
 assert.equal(process.version, "v24.22.3");
 assert.equal(process.versions.openssl, "3.5.9");
@@ -317,4 +317,14 @@ test("fetchModelCatalog refuses a client without a gateway policy before any req
     await assert.rejects(c.fetchModelCatalog(), { code: "transport.catalog_policy" });
     assert.equal(hits, before);
   } finally { s.close(); s.closeAllConnections(); }
+});
+
+test("catalog keeps HTTP throttling and rejects partial responses before parsing", async () => {
+  for (const [status, headers] of [[429, {}], [206, {}], [200, { link: '<page2>; rel="next"' }],
+    [200, { "content-range": "items 0-2/4" }]]) {
+    const response = new Response("sensitive", { status, headers });
+    await assert.rejects(catalogText(response), { status, code: status === 200 ? "transport.catalog_partial" : "transport.catalog_status" });
+    assert.equal(response.bodyUsed, true);
+  }
+  assert.equal(await catalogText(new Response("complete")), "complete");
 });

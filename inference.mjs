@@ -1,12 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { BoundedInferenceClient } from './transport.mjs';
+import { BoundedInferenceClient, observeGpuThrottling, PolicyRefusal } from './transport.mjs';
 
 // Upper bound on the raw model report read before the SDK decodes it.
 export const MAX_MODEL_REPORT_BYTES = 8 * 1024 * 1024;
 
 const reportCapture = new AsyncLocalStorage();
 
-const policyError = (code) => Object.assign(new Error(`NEAR policy rejected verification: ${code}`), { code });
+const policyError = code => new PolicyRefusal(code);
 const hexKey = (value) => typeof value === 'string' ? value.toLowerCase().replace(/^0x/, '') : undefined;
 const deepFreeze = (value) => {
   if (value && typeof value === 'object') Object.values(Object.freeze(value)).forEach(deepFreeze);
@@ -176,18 +176,20 @@ export const withCompleteSetPolicy = (Base) => class extends Base {
   }
 
   async createVerificationState(model) {
-    const capture = { open: true, reports: [], verifiedAt: undefined };
-    try {
-      const session = await reportCapture.run(capture, () => super.createVerificationState(model));
-      const guarded = enforceCompleteVerifiedSet({ model, rawReports: capture.reports, session });
-      // Bound once to this verification; a later session cannot reassign it.
-      Object.defineProperty(capture, 'verifiedAt', { value: guarded.attestationResult.verifiedAt, writable: false });
-      return guarded;
-    } finally {
-      // The cached session's fetch closure outlives verification, so stop capturing and drop the bytes.
-      capture.open = false;
-      capture.reports = [];
-    }
+    return observeGpuThrottling(async () => {
+      const capture = { open: true, reports: [], verifiedAt: undefined };
+      try {
+        const session = await reportCapture.run(capture, () => super.createVerificationState(model));
+        const guarded = enforceCompleteVerifiedSet({ model, rawReports: capture.reports, session });
+        // Bound once to this verification; a later session cannot reassign it.
+        Object.defineProperty(capture, 'verifiedAt', { value: guarded.attestationResult.verifiedAt, writable: false });
+        return guarded;
+      } finally {
+        // The cached session's fetch closure outlives verification, so stop capturing and drop the bytes.
+        capture.open = false;
+        capture.reports = [];
+      }
+    });
   }
 };
 

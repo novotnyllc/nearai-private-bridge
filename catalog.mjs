@@ -1,13 +1,14 @@
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from 'node:crypto'
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto'
 import { readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { dirname } from 'node:path'
 
 // No fixed model: the authenticated catalog lists candidates, and each one is proven by attestation before
 // it is exposed.
 const ID = /^[A-Za-z0-9._-]{1,128}\/[A-Za-z0-9._-]{1,128}$/
 const basename = id => id.slice(id.indexOf('/') + 1)
-const textOnly = list => Array.isArray(list) && list.length === 1 && list[0] === 'text'
-const takesText = list => Array.isArray(list) && list.includes('text') && list.every(m => typeof m === 'string')
+const modalities = list => Array.isArray(list) && list.length > 0 && new Set(list).size === list.length &&
+  list.every(m => typeof m === 'string' && m.length > 0 && m.trim() === m)
 
 function need(condition) {
   if (!condition) throw new Error('catalog')
@@ -24,15 +25,28 @@ export function canonicalModel(id, models) {
 
 // Fail closed on malformed entries or duplicate full IDs anywhere in the catalog. Only ready models with text input
 // and text-only output are kept; a shared bare name stays servable by full ID and is refused as a bare name.
-export function parseCatalog(text) {
+export function parseCatalog(text, previous = []) {
   const body = JSON.parse(text)
   need(body !== null && typeof body === 'object' && Array.isArray(body.data))
+  // Only a complete list can prove a removal. Refuse unfamiliar pagination metadata.
+  for (const [key, value] of Object.entries(body)) {
+    if (key === 'data' || key === 'object') continue
+    if (key === 'total' || key === 'total_count') need(value === body.data.length)
+    else if (key === 'has_more') need(value === false)
+    else need(['next', 'next_cursor', 'next_page', 'next_page_token'].includes(key) && value === null)
+  }
   const ids = new Set(), models = []
   for (const entry of body.data) {
     need(entry !== null && typeof entry === 'object' && typeof entry.id === 'string' && ID.test(entry.id))
     need(!ids.has(entry.id))
     ids.add(entry.id)
-    if (entry.is_ready === false || !takesText(entry.input_modalities) || !textOnly(entry.output_modalities)) continue
+    need(entry.is_ready === undefined || typeof entry.is_ready === 'boolean')
+    const { input_modalities: input, output_modalities: output } = entry
+    // A nested-only architecture is unsupported and cannot establish removal of a served route.
+    if (input === undefined && output === undefined && !previous.includes(entry.id) &&
+        modalities(entry.architecture?.input_modalities) && modalities(entry.architecture?.output_modalities)) continue
+    need(modalities(input) && modalities(output))
+    if (entry.is_ready === false || !input.includes('text') || output.length !== 1 || output[0] !== 'text') continue
     const model = { id: entry.id, object: 'model', owned_by: 'nearai' }
     if (Number.isInteger(entry.context_length) && entry.context_length > 0) model.context_length = entry.context_length
     models.push(Object.freeze(model))
@@ -41,26 +55,42 @@ export function parseCatalog(text) {
 }
 
 // Authenticated catalog from the attested, pinned gateway through the policy client.
-export async function loadCatalog(client) {
-  return parseCatalog(await client.fetchModelCatalog())
+export async function loadCatalog(client, previous) {
+  return parseCatalog(await client.fetchModelCatalog(), previous)
 }
 
-// Prove each candidate with a bounded number in flight and one overall deadline. A model whose proof fails or
-// does not finish in time is skipped; nothing falls back to another model and no prompt is sent.
-export async function proveCatalog(models, prove, { concurrency = 2, timeoutMs = 120_000 } = {}) {
-  const deadline = AbortSignal.timeout(timeoutMs)
+// Exclude unsupported candidates, but never publish a transient omission or a failed revalidation.
+export async function proveCatalog(models, prove, { concurrency = availableParallelism(), timeoutMs = 120_000,
+  previous = [], statusOf = error => error?.status } = {}) {
+  const cancel = new AbortController()
+  const deadline = AbortSignal.any([cancel.signal, AbortSignal.timeout(timeoutMs)])
   const expired = new Promise(resolve => deadline.addEventListener('abort', resolve, { once: true }))
   const proven = new Set()
-  let next = 0
+  let next = 0, failed
   async function worker() {
     while (next < models.length && !deadline.aborted) {
       const { id } = models[next++]
-      const done = Symbol(randomUUID())
-      const result = await Promise.race([Promise.resolve().then(() => prove(id, deadline)).then(() => done, () => undefined), expired])
-      if (result === done && !deadline.aborted) proven.add(id)
+      try {
+        await Promise.resolve().then(() => {
+          deadline.throwIfAborted()
+          return prove(id, deadline)
+        })
+        proven.add(id)
+      } catch (error) {
+        const status = statusOf(error)
+        // Only an explicit missing route for a new candidate permits exclusion.
+        if (status !== 404 || previous.includes(id)) {
+          if (!failed || status === 429) failed = error
+          cancel.abort()
+        }
+        if (error?.drained) await error.drained
+      }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(concurrency, models.length) }, worker))
+  // SDK proofs may ignore cancellation. Return the error now and keep the refresh shared until they settle.
+  const drained = Promise.all(Array.from({ length: Math.min(concurrency, models.length) }, worker))
+  await Promise.race([drained, expired])
+  if (deadline.aborted) throw Object.assign(new Error('incomplete catalog', { cause: failed }), { drained })
   return Object.freeze(models.filter(m => proven.has(m.id)))
 }
 
@@ -69,7 +99,8 @@ export async function proveCatalog(models, prove, { concurrency = 2, timeoutMs =
 export const CATALOG_CACHE_PATH = '/run/nearai-catalog/models.enc'
 export const CATALOG_CACHE_TTL_MS = 6 * 60 * 60 * 1000
 const CACHE_MAX_BYTES = 256 * 1024
-const CACHE_INFO = 'nearai-private-bridge catalog cache v1'
+// A v1 snapshot may have silently dropped a throttled model.
+const CACHE_INFO = 'nearai-private-bridge catalog cache v2'
 const cacheKey = apiKey => Buffer.from(hkdfSync('sha256', apiKey, Buffer.alloc(0), CACHE_INFO, 32))
 
 export function sealCatalog(models, apiKey, now = Date.now()) {
@@ -121,7 +152,9 @@ export function writeCachedCatalog(path, models, apiKey, now = Date.now()) {
     const dir = statSync(dirname(path))
     if (!dir.isDirectory() || (dir.mode & 0o777) !== 0o700 || dir.uid !== process.getuid()) return false
     const temp = path + '.' + randomBytes(8).toString('hex')
-    writeFileSync(temp, sealCatalog(models, apiKey, now) + '\n', { mode: 0o600, flag: 'wx' })
+    const sealed = sealCatalog(models, apiKey, now) + '\n'
+    if (sealed.length > CACHE_MAX_BYTES) return false
+    writeFileSync(temp, sealed, { mode: 0o600, flag: 'wx' })
     renameSync(temp, path)
     return true
   } catch {

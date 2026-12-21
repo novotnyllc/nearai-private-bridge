@@ -13,7 +13,7 @@ Free ports 19437 and 28142 on the Mac before you start. The guest refuses to sta
 
 ## 1. Verify the release
 
-Use only a checkout of `https://github.com/novotnyllc/nearai-private-bridge.git` whose `v0.2.0` tag is signed by the SSH key with fingerprint `SHA256:mUgy9Tf1/G9QvLPVEQ4rVNwI0hmSOSbq5EIBtg/fkns`. Get that fingerprint from a source other than the release itself. Check out exactly the tagged commit and make sure the tree has no local changes before you run anything from it. If the signature or the fingerprint doesn't match, stop.
+Use only a checkout of `https://github.com/novotnyllc/nearai-private-bridge.git` whose `v0.3.0` tag is signed by the SSH key with fingerprint `SHA256:mUgy9Tf1/G9QvLPVEQ4rVNwI0hmSOSbq5EIBtg/fkns`. Get that fingerprint from a source other than the release itself. Check out exactly the tagged commit and make sure the tree has no local changes before you run anything from it. If the signature or the fingerprint doesn't match, stop.
 
 ## 2. Start
 
@@ -78,20 +78,49 @@ It prints `LIVE_STOP_DONE guest=<guest>`. The first terminal then removes the gu
 
 Verify the target tag as in step 1 in a fresh clone, then start from that checkout. Every run uses a new guest and a new run directory, so nothing carries over.
 
+## Installed endpoint
+
+For an existing OCX installation on an Apple silicon Mac, verify the release as in step 1 and skip the disposable harness. The endpoint and the harness use the same port. The endpoint expects Apple Container at `/usr/local/bin/container`, Python 3 at `/usr/bin/python3` and the NEAR key available to the login agent as `NEARAI_API_KEY`. A shell-only export does not reach launchd. Keep credentials out of source files, arguments and plists.
+
+1. Build from the clean checkout with `container build -f endpoint/Dockerfile -t nearai-private-bridge:v0.3.0 .`. Inspect that tag with `container image inspect`. Record the full `configuration.descriptor.digest` including `sha256:`. Keep the previous image available for rollback.
+2. Create a private service directory (mode 0700). Copy `endpoint/controller.py` there. Save the image digest in `image.id`. Generate a random local bearer with 32 bytes of entropy encoded as hex. Save only the lowercase SHA-256 hex digest of its ASCII string, excluding the newline, in `bearer.sha256`. Keep these files owner-only. Retain the original bearer in the OCX credential store. Preserve it across upgrades.
+3. Copy the plist from `endpoint/` to `~/Library/LaunchAgents/`, replacing `@DIR@` with the XML-escaped absolute service directory. Check it with `plutil -lint`. Bootstrap the plist in your login domain with `launchctl bootstrap "gui/$(id -u)" path-to-plist`. Check for `ready` in the service directory. A failed boot records a stage in `boot-stage`.
+4. Add a distinct OCX OpenAI Chat provider using the settings in `ocx-settings.json` and the local bearer. Preserve existing providers and choose a unique alias template if model names overlap. Test discovery with `ocx provider test` and the provider name. Verify a small synthetic request before sending private data.
+5. To stop, drain client requests and run `launchctl bootout "gui/$(id -u)/com.novotnyllc.nearai-private-bridge"`. Move the plist outside LaunchAgents to keep it stopped after login. For rollback, restore the previous controller, image tag and matching digest together before bootstrapping again.
+
 ## Startup
 
-Without a valid cache, the verifier reads NEAR's authenticated model list for your key at start. That list carries no TEE or encryption details, so each text model must also pass its own SDK hardware attestation check before it is offered. The verifier checks hardware evidence again before the first prompt. The verified list is cached on the Mac in `$HOME/Library/Caches/nearai-private-bridge/models.enc`, an encrypted file tied to your API key that holds only model IDs, context limits and a timestamp. It contains no prompts, keys or attestation state. A cache under 6 hours old lets the next start skip model discovery. After your models or permissions change, start with `zsh test/isolation/run-live.zsh --refresh`. The guest keeps the same list in memory for its whole life, and the selected model is still checked on every request. In the live run, the first cold start made no dispatch until OCX had fetched `/v1/models`. The first request after start can take longer while evidence is fetched.
+Without a valid cache, the verifier reads NEAR's authenticated model list for your key at start. That list carries no TEE or encryption details, so each text model must also pass its own SDK hardware attestation check before it is offered. The verifier checks hardware evidence again before the first prompt. The verified list is cached on the Mac in `$HOME/Library/Caches/nearai-private-bridge/models.enc`, an encrypted file tied to your API key that holds only model IDs, context limits and a timestamp. It contains no prompts, keys or attestation state. A cache under 6 hours old lets the next start skip model discovery. The installed endpoint has no scheduled restart. Every chat still requires valid evidence for its model. In the live run, the first cold start made no dispatch until OCX had fetched `/v1/models`. The first request after start can take longer while evidence is fetched.
+
+## Refresh models without a restart
+
+Send an authenticated GET to `/v1/models` with `Cache-Control: no-cache` on the bridge. Ordinary reads continue to use the current list. Concurrent refreshes share one discovery pass. After cancellation, new refresh attempts share the failure until outstanding checks finish. A successful refresh returns the replacement list and updates the sealed guest cache. A failed refresh keeps the old list available and returns 503 or a confirmed upstream 429. A model that disappears from the provider list is removed from new requests. A queued request fails before submission if its model name no longer resolves to the same ID. Work already submitted finishes on its original client.
+
+The installed controller uses a separate single-use file, `models.clean.enc`, in that Mac cache directory. It consumes the snapshot at startup and exports the latest sealed guest list only after a clean drain. A crash or a route replacement forces new discovery. A transient proof failure prevents publication of an incomplete list. The controller retries a failed boot and keeps a running guest available during a failed replacement. Snapshots from before this check are ignored once on upgrade. An incomplete or paginated response cannot establish a model removal. The six-hour check applies to that startup file alone. There is no refresh timer for a running guest. The isolated test harness also accepts `--refresh` to bypass import at startup.
+
+## Prompt caching and usage
+
+The bridge derives a secret prefix scope from the provider and local credentials, model and optional local cache key. It keeps no local answer cache. Restarts and model refreshes preserve that scope. NEAR controls cache capacity and eviction. Rotating either credential separates subsequent requests from the old scope. Cached reads are part of prompt tokens. Reasoning is part of completion tokens. Missing detail means unknown. Incomplete base counts or inconsistent usage suppress the whole measurement, including in streaming replies. Exclude those requests from measured cost totals and report the coverage gap. See the [bridge contract and regression checklist](bridge-contract.md) for the supported fields, failure paths and isolation boundary.
+
+## Concurrent requests
+
+The verifier sizes active work and the waiting queue from available guest memory at startup. Each accepted upload reserves one bounded buffer before reading. Reading the whole body before queueing lets the server see a disconnect while waiting for execution. This is an estimate of input memory. SDK, output and verification allocations can vary. Queued work shares the request deadline. Keep the client write side open until the reply. A TCP FIN is treated as cancellation. A disconnect removes a waiter or cancels the in-flight request. Verification work that cannot be canceled keeps its reservation until it settles. Status streams have a separate budget and slow readers are disconnected.
+
+The macOS relay accepts connections without waiting for a worker. It separates direct POST requests from discovery and status traffic using the first method byte. A challenge and its follow-up stay on the original connection. Host descriptor and process limits and guest memory bound admission. Excess requests receive 503 where the socket permits. The relay clock starts at accept and includes setup and the guest deadline. Each relay passes its socket directly to a supervised process and reaps it on exit or timeout.
+
+On a connection failure the controller rechecks TLS under the existing egress policy. Confirmed loss starts a replacement with fresh address pins and the normal isolation and readiness checks. New connections switch after readiness. Chats drain on the old guest. Status readers receive a reconnect event. The bundled reader reports a gap, proves the replacement listener on a new connection and subscribes again. Events during the gap cannot be replayed. Failed replacements trigger revalidation after backoff. The bridge never resubmits inference during recovery.
 
 ## Errors
 
 | What you see | Meaning |
 | --- | --- |
 | 400 | Unsupported model, field, tool or content. Nothing was sent. |
-| 503 before any answer | The verifier is busy (four requests at a time), still waiting for its supervisor, or NEAR refused a check before anything was sent. |
-| 422 with `x-should-retry: false` | The request may have reached the model, but the reply couldn't be verified. It isn't resent. |
+| 429 before submission | Gateway or GPU evidence throttling. No inference was sent. |
+| 503 before any answer | The relay is at capacity, the verifier is waiting for its supervisor, its memory-sized queue is full, or NEAR refused a check before inference. |
+| 422 with `x-should-retry: false` | The SDK was called. The error message identifies the phase and upstream status when available. The bridge does not resend. |
 | The supervisor prints `unavailable` | The verifier stopped after start. Requests in flight have unknown outcomes. Stop and start a new run. |
 
-The verifier refuses image input, hosted tools, saved response state and unknown fields before anything leaves the guest.
+The verifier passes `reasoning_effort` to the model unchanged. It drops hosted and MCP functions from mixed tool lists. It refuses requests that select a blocked function or leave no usable tools, along with image input, saved response state and unknown fields.
 
 ## Reporting a security issue
 

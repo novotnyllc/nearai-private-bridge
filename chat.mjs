@@ -4,8 +4,8 @@ const hosted = new Set(['web_search', 'web_search_preview', 'image_generation', 
   'computer_use', 'computer_use_preview', 'code_interpreter', 'mcp', 'tool_search', 'local_shell', 'x_search',
   'advisor', 'consult_advisor', 'image_gen', 'video_gen', 'video_generation'])
 const requestKeys = new Set(['model', 'messages', 'stream', 'stream_options', 'max_tokens', 'max_completion_tokens',
-  'temperature', 'top_p', 'tools', 'tool_choice', 'parallel_tool_calls'])
-const maxTokens = 65_536
+  'prompt_cache_key', 'stop', 'frequency_penalty', 'presence_penalty', 'response_format', 'seed', 'n', 'store',
+  'temperature', 'top_p', 'reasoning_effort', 'tools', 'tool_choice', 'parallel_tool_calls'])
 
 function need(condition) {
   if (!condition) throw new Error('unsupported chat data')
@@ -17,8 +17,10 @@ const isText = content => typeof content === 'string' ||
   (Array.isArray(content) && content.length > 0 && content.every(p => only(p, ['type', 'text']) && p.type === 'text' && typeof p.text === 'string'))
 const callId = id => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)
 
+const validName = name => typeof name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(name)
+
 export function allowedFunction(name) {
-  if (typeof name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) return false
+  if (!validName(name)) return false
   const lower = name.toLowerCase().replaceAll('-', '_')
   return !lower.includes('mcp__') && !lower.includes('opencodex_tool_search') &&
     !hosted.has(lower.split('__').at(-1)) &&
@@ -44,7 +46,7 @@ export function checkSignedChoice(choice) {
   const calls = message.tool_calls ?? []
   need(Array.isArray(calls) && calls.every(validCall) && new Set(calls.map(call => call.id)).size === calls.length)
   need(choice.finish_reason === 'tool_calls' ? calls.length > 0 : calls.length === 0)
-  need(calls.length > 0 || Boolean(message.content) || Boolean(message.reasoning_content))
+  need(choice.finish_reason === 'length' || calls.length > 0 || Boolean(message.content) || Boolean(message.reasoning_content))
 }
 
 function message(m, pending) {
@@ -56,11 +58,12 @@ function message(m, pending) {
   // Every earlier call needs its output before the conversation continues.
   need(pending.size === 0)
   if (m.role === 'assistant') {
-    need(only(m, ['role', 'content', 'tool_calls', 'reasoning_content']) && (m.content == null || isText(m.content)))
+    need(only(m, ['role', 'content', 'tool_calls', 'reasoning_content', 'reasoning']) && (m.content == null || isText(m.content)))
     const out = { role: 'assistant', content: m.content ?? null }
-    if (m.reasoning_content !== undefined) {
-      need(typeof m.reasoning_content === 'string')
-      out.reasoning_content = m.reasoning_content
+    if (m.reasoning_content !== undefined || m.reasoning !== undefined) {
+      const reasoning = m.reasoning_content === undefined ? m.reasoning : m.reasoning_content
+      need(typeof reasoning === 'string' && (m.reasoning === undefined || m.reasoning === reasoning))
+      out.reasoning_content = reasoning
     }
     if (m.tool_calls !== undefined) {
       need(Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
@@ -73,13 +76,13 @@ function message(m, pending) {
     need(out.content !== null || out.tool_calls || Boolean(out.reasoning_content))
     return out
   }
-  need(['system', 'user'].includes(m.role) && only(m, ['role', 'content']) && isText(m.content))
-  return { role: m.role, content: m.content }
+  need(['system', 'developer', 'user'].includes(m.role) && only(m, ['role', 'content']) && isText(m.content))
+  return { role: m.role === 'developer' ? 'system' : m.role, content: m.content }
 }
 
 function tool(t) {
   need(only(t, ['type', 'function']) && t.type === 'function' &&
-    only(t.function, ['name', 'description', 'parameters', 'strict']) && allowedFunction(t.function.name))
+    only(t.function, ['name', 'description', 'parameters', 'strict']) && validName(t.function.name))
   const { name, description, parameters, strict } = t.function
   need(description === undefined || typeof description === 'string')
   need(parameters === undefined || (plain(parameters) && parameters.type === 'object'))
@@ -87,7 +90,7 @@ function tool(t) {
   return { type: 'function', function: { name, description, parameters, strict } }
 }
 
-export function toVerifiedChat(body, models) {
+export function toVerifiedChat(body, models, contextLength) {
   need(plain(body) && Object.keys(body).every(key => requestKeys.has(key)) && models.includes(body.model))
   need(body.stream === undefined || typeof body.stream === 'boolean')
   need(body.stream_options === undefined || (body.stream === true && only(body.stream_options, ['include_usage']) &&
@@ -98,10 +101,43 @@ export function toVerifiedChat(body, models) {
   need(pending.size === 0 && messages.at(-1).role !== 'assistant')
   const out = { model: body.model, messages, stream: false }
   need(body.max_tokens === undefined || body.max_completion_tokens === undefined)
-  const max = body.max_completion_tokens ?? body.max_tokens
+  const max = body.max_completion_tokens === undefined ? body.max_tokens : body.max_completion_tokens
   if (max !== undefined) {
-    need(Number.isInteger(max) && max > 0 && max <= maxTokens)
+    need(Number.isSafeInteger(max) && max > 0 && (contextLength === undefined || max <= contextLength))
     out.max_tokens = max
+  }
+  need(body.n === undefined || body.n === 1)
+  need(body.store === undefined || body.store === false)
+  if (body.prompt_cache_key !== undefined)
+    need(typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim().length > 0)
+  if (body.seed !== undefined) {
+    need(Number.isSafeInteger(body.seed))
+    out.seed = body.seed
+  }
+  for (const key of ['frequency_penalty', 'presence_penalty']) {
+    if (body[key] === undefined) continue
+    need(Number.isFinite(body[key]) && Math.abs(body[key]) <= 2)
+    out[key] = body[key]
+  }
+  if (body.stop !== undefined) {
+    const stops = Array.isArray(body.stop) ? body.stop : [body.stop]
+    need(stops.length && stops.every(value => typeof value === 'string' && value.length))
+    out.stop = body.stop
+  }
+  const format = body.response_format
+  if (format !== undefined) {
+    if (format?.type === 'json_schema') {
+      const schema = format.json_schema
+      need(only(format, ['type', 'json_schema']) && only(schema, ['name', 'description', 'schema', 'strict']) &&
+        validName(schema.name) && plain(schema.schema) &&
+        (schema.description === undefined || typeof schema.description === 'string') &&
+        (schema.strict === undefined || typeof schema.strict === 'boolean'))
+    } else need(only(format, ['type']) && ['text', 'json_object'].includes(format.type))
+    out.response_format = format
+  }
+  if (body.reasoning_effort !== undefined) {
+    need(typeof body.reasoning_effort === 'string' && body.reasoning_effort.trim().length > 0)
+    out.reasoning_effort = body.reasoning_effort
   }
   if (body.temperature !== undefined) {
     need(typeof body.temperature === 'number' && body.temperature >= 0 && body.temperature <= 2)
@@ -116,9 +152,13 @@ export function toVerifiedChat(body, models) {
     out.parallel_tool_calls = body.parallel_tool_calls
   }
   if (body.tools !== undefined) {
-    need(Array.isArray(body.tools) && body.tools.length > 0)
-    out.tools = body.tools.map(tool)
-    need(new Set(out.tools.map(t => t.function.name)).size === out.tools.length)
+    need(Array.isArray(body.tools))
+    const tools = body.tools.map(tool)
+    need(new Set(tools.map(t => t.function.name)).size === tools.length)
+    // OCX advertises hosted functions alongside local tools even when none were requested.
+    out.tools = tools.filter(t => allowedFunction(t.function.name))
+    if (!tools.length) delete out.tools
+    else need(out.tools.length > 0)
   }
   const choice = body.tool_choice
   if (choice !== undefined) {
@@ -130,11 +170,31 @@ export function toVerifiedChat(body, models) {
   return out
 }
 
+// Missing detail stays unknown. A malformed or conflicting count invalidates the entire measurement.
+function count(...values) {
+  const supplied = values.filter(v => v != null)
+  if (!supplied.length) return undefined
+  const [first] = supplied
+  return Number.isSafeInteger(first) && first >= 0 && supplied.every(v => v === first) ? first : null
+}
+
 function usageOf(usage) {
   if (!plain(usage)) return undefined
-  const out = {}
-  for (const key of ['prompt_tokens', 'completion_tokens', 'total_tokens'])
-    if (Number.isInteger(usage[key]) && usage[key] >= 0) out[key] = usage[key]
+  const prompt = count(usage.prompt_tokens, usage.input_tokens)
+  const completion = count(usage.completion_tokens, usage.output_tokens)
+  if (prompt == null || completion == null || !Number.isSafeInteger(prompt + completion)) return undefined
+  const total = count(usage.total_tokens)
+  if (total !== undefined && total !== prompt + completion) return undefined
+  const miss = count(usage.prompt_cache_miss_tokens)
+  if (miss === null) return undefined
+  const cached = count(usage.prompt_tokens_details?.cached_tokens, usage.input_tokens_details?.cached_tokens,
+    usage.prompt_cache_hit_tokens, usage.cached_tokens, miss === undefined ? undefined : prompt - miss)
+  const reasoning = count(usage.completion_tokens_details?.reasoning_tokens, usage.output_tokens_details?.reasoning_tokens,
+    usage.reasoning_tokens)
+  if (cached === null || cached > prompt || reasoning === null || reasoning > completion) return undefined
+  const out = { prompt_tokens: prompt, completion_tokens: completion, total_tokens: total }
+  if (cached !== undefined) out.prompt_tokens_details = { cached_tokens: cached }
+  if (reasoning !== undefined) out.completion_tokens_details = { reasoning_tokens: reasoning }
   return out
 }
 
@@ -155,6 +215,6 @@ export function replay(result, stream, includeUsage = false) {
   if (delta.tool_calls) delta.tool_calls = delta.tool_calls.map((c, index) => ({ index, ...c }))
   let out = chunk([{ index: 0, delta, finish_reason: null }]) +
     chunk([{ index: 0, delta: {}, finish_reason: choice.finish_reason }])
-  if (includeUsage) out += chunk([], { usage })
+  if (includeUsage && usage) out += chunk([], { usage })
   return out + 'data: [DONE]\n\n'
 }
